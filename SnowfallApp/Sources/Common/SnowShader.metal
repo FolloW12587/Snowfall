@@ -13,6 +13,7 @@ struct VertexOut {
     float4 position [[position]];
     float pointSize [[point_size]];
     float4 color;
+    float haze;
 };
 
 struct Uniforms {
@@ -38,14 +39,34 @@ float2 convert_to_metal_coordinates(float2 point, float2 viewSize) {
                   (2.0f * -point.y * inverseViewSize.y) + 1.0f);
 }
 
+float fog_window_visibility(float2 point, constant Uniforms &uniforms) {
+    if (!uniforms.isWindowInteractionEnabled || uniforms.windowRect.z <= 0.0) return 1.0;
+
+    float2 center = uniforms.windowRect.xy + uniforms.windowRect.zw * 0.5;
+    float2 halfSize = uniforms.windowRect.zw * 0.5;
+    float displayScale = uniforms.screenSize.y / 1080.0;
+    float radius = min(10.0 * displayScale, min(halfSize.x, halfSize.y));
+    float2 offset = abs(point - center) - halfSize + radius;
+    float distance = length(max(offset, 0.0)) + min(max(offset.x, offset.y), 0.0) - radius;
+    return smoothstep(0.0, 16.0 * displayScale, distance);
+}
+
 vertex VertexOut vertex_main(const device Snowflake *snowflakes [[buffer(0)]],
                               constant Uniforms &uniforms [[buffer(1)]],
                               uint vertexID [[vertex_id]]) {
     VertexOut out;
-    float2 pos = convert_to_metal_coordinates(snowflakes[vertexID].position, uniforms.screenSize);
+    Snowflake flake = snowflakes[vertexID];
+    float2 pos = convert_to_metal_coordinates(flake.position, uniforms.screenSize);
+    float sizeRange = max(0.001, uniforms.maxSize - uniforms.minSize);
+    float depth = 1.0 - clamp((flake.size - uniforms.minSize) / sizeRange, 0.0, 1.0);
+    float haze = uniforms.fogDensity * (0.2 + depth * 0.8)
+        * fog_window_visibility(flake.position, uniforms);
     out.position = float4(pos, 0, 1);
-    out.pointSize = snowflakes[vertexID].size * uniforms.renderScale;
-    out.color = snowflakes[vertexID].color;
+    out.pointSize = flake.size * uniforms.renderScale;
+    out.color = flake.color;
+    out.color.rgb = mix(out.color.rgb, float3(0.82, 0.87, 0.93), haze * 0.3);
+    out.color.a *= 1.0 - haze * 0.75;
+    out.haze = haze;
     return out;
 }
 
@@ -53,7 +74,8 @@ fragment float4 fragment_main(VertexOut fragData [[stage_in]],
                                float2 pointCoord [[point_coord]]) {
     float dist = length(pointCoord - 0.5);
     float delta = fwidth(dist);
-    float alpha = 1.0 - smoothstep(0.45 - delta, 0.45 + delta, dist);
+    float innerEdge = mix(0.45 - delta, 0.16, fragData.haze);
+    float alpha = 1.0 - smoothstep(innerEdge, 0.48 + delta, dist);
     if (alpha < 0.01) discard_fragment();
 
     float finalAlpha = fragData.color.a * alpha;
@@ -94,19 +116,22 @@ fragment float4 fog_fragment(FogVertexOut fragData [[stage_in]],
 
     float2 point = fragData.position.xy / uniforms.renderScale;
     float2 uv = point / uniforms.screenSize;
-    float noise = fog_noise(uv * float2(9.0, 6.0) + float2(uniforms.time * 0.025, 0.0));
-    float alpha = uniforms.fogDensity * (0.38 + noise * 0.16);
-
-    if (uniforms.isWindowInteractionEnabled && uniforms.windowRect.z > 0.0) {
-        float2 minimum = uniforms.windowRect.xy;
-        float2 maximum = minimum + uniforms.windowRect.zw;
-        float2 distance = max(max(minimum - point, point - maximum), 0.0);
-        float feather = 28.0 * uniforms.screenSize.y / 1080.0;
-        alpha *= smoothstep(0.0, feather, length(distance));
-    }
+    float2 aspectUV = float2(uv.x * uniforms.screenSize.x / uniforms.screenSize.y, uv.y);
+    float wind = clamp(uniforms.windStrength, 0.0, 5.0);
+    float2 largeFlow = float2(uniforms.time * (0.015 + wind * 0.004), uniforms.time * 0.005);
+    float largeNoise = fog_noise(aspectUV * 2.4 + largeFlow);
+    float2 detailFlow = float2(-uniforms.time * 0.012, uniforms.time * 0.018);
+    float detailNoise = fog_noise(aspectUV * 7.5 + detailFlow + (largeNoise - 0.5) * 0.35);
+    float banks = largeNoise * 0.75 + detailNoise * 0.25;
+    float patches = smoothstep(0.22, 0.78, banks);
+    float modulation = 1.0 + sin(uniforms.time * 0.27) * 0.035
+        + sin(uniforms.time * 0.11 + 1.7) * 0.015;
+    float verticalGradient = mix(0.94, 1.06, uv.y);
+    float alpha = uniforms.fogDensity * (0.12 + patches * 0.42) * modulation * verticalGradient;
+    alpha *= fog_window_visibility(point, uniforms);
 
     if (alpha < 0.001) discard_fragment();
-    return float4(0.94, 0.97, 1.0, alpha);
+    return float4(0.82, 0.87, 0.93, alpha);
 }
 
 struct SnowdriftVertex {

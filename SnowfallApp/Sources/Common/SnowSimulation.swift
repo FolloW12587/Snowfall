@@ -41,7 +41,7 @@ enum SnowSimulation {
                     && flake.position.y <= u.windowRect.y + u.windowRect.w
                 if onWindow {
                     if let onLanding, !flake.hasLanded {
-                        onLanding(flake.position.x, flake.size * 0.025)
+                        onLanding(flake.position.x, flake.size * 0.005)
                         flake.hasLanded = true
                     }
                     flake.position += flake.velocity * (0.1 * step)
@@ -75,6 +75,24 @@ enum SnowSimulation {
                 }
                 buffer[id] = flake
             }
+        }
+    }
+
+    static func updateReleased(_ flakes: inout [Snowflake], uniforms u: SnowUniforms) {
+        let step = u.deltaTime * 60
+        for id in flakes.indices {
+            flakes[id].velocity.y += 0.08 * step
+            flakes[id].position += flakes[id].velocity * step
+            flakes[id].position.x += u.windStrength * flakes[id].size * 0.025 * step
+            let remaining = u.screenSize.y - flakes[id].position.y
+            if remaining < 100 {
+                flakes[id].color.w = min(flakes[id].color.w, max(0, remaining / 100))
+            }
+        }
+        flakes.removeAll { flake in
+            flake.position.y > u.screenSize.y + flake.size
+                || flake.position.x < -200 || flake.position.x > u.screenSize.x + 200
+                || flake.color.w <= 0
         }
     }
 

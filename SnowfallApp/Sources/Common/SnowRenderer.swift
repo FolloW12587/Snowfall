@@ -27,6 +27,7 @@ final class SnowRenderer: NSObject {
     private var fogPipelineState: MTLRenderPipelineState!
     private var driftPipelineState: MTLRenderPipelineState!
     private var snowflakes: [Snowflake] = []
+    private var releasedSnowflakes: [Snowflake] = []
     private final class FrameSlot {
         var buffer: MTLBuffer?
         var driftBuffer: MTLBuffer?
@@ -64,7 +65,7 @@ final class SnowRenderer: NSObject {
         self.screenSize = SIMD2(Float(screenRect.width * backingScaleFactor),
                                 Float(screenRect.height * backingScaleFactor))
         self.renderScale = Float(mtkView.drawableSize.width) / screenSize.x
-        self.snowdrifts = SnowdriftController(screenSize: screenSize, scale: Float(backingScaleFactor))
+        self.snowdrifts = SnowdriftController(scale: Float(backingScaleFactor))
         generateSnowflakes()
     }
 
@@ -192,7 +193,6 @@ extension SnowRenderer: MTKViewDelegate {
         self.screenSize = SIMD2(Float(view.bounds.width * backingScaleFactor),
                                 Float(view.bounds.height * backingScaleFactor))
         self.renderScale = Float(size.width) / screenSize.x
-        snowdrifts.resize(screenSize: screenSize)
     }
 
     internal func draw(in view: MTKView) {
@@ -236,21 +236,31 @@ extension SnowRenderer: MTKViewDelegate {
         } else {
             driftWindow = nil
         }
-        snowdrifts.update(activeWindow: driftWindow, deltaTime: deltaTime,
-                          windStrength: Settings.shared.windStrength, isEnabled: accumulationEnabled)
+        let burst = snowdrifts.update(activeWindow: driftWindow,
+                                      windStrength: Settings.shared.windStrength,
+                                      isEnabled: accumulationEnabled)
+        releasedSnowflakes.append(contentsOf: burst)
+        SnowSimulation.updateReleased(&releasedSnowflakes, uniforms: uniforms)
         let landingHandler: ((Float, Float) -> Void)? = accumulationEnabled ? { x, amount in
             self.snowdrifts.deposit(at: x, amount: amount)
         } : nil
         SnowSimulation.update(&snowflakes, uniforms: uniforms, onLanding: landingHandler)
         let driftVertices = snowdrifts.makeVertices()
 
-        let bufferSize = particleCount * MemoryLayout<Snowflake>.stride
-        if slot.buffer?.length != bufferSize {
+        let totalParticleCount = particleCount + releasedSnowflakes.count
+        let bufferSize = totalParticleCount * MemoryLayout<Snowflake>.stride
+        if slot.buffer?.length ?? 0 < bufferSize {
             slot.buffer = device.makeBuffer(length: bufferSize, options: .storageModeShared)
         }
         guard let particleBuffer = slot.buffer else { return }
         snowflakes.withUnsafeBytes { bytes in
-            particleBuffer.contents().copyMemory(from: bytes.baseAddress!, byteCount: bufferSize)
+            particleBuffer.contents().copyMemory(from: bytes.baseAddress!, byteCount: particleCount * MemoryLayout<Snowflake>.stride)
+        }
+        if !releasedSnowflakes.isEmpty {
+            releasedSnowflakes.withUnsafeBytes { bytes in
+                particleBuffer.contents().advanced(by: particleCount * MemoryLayout<Snowflake>.stride)
+                    .copyMemory(from: bytes.baseAddress!, byteCount: releasedSnowflakes.count * MemoryLayout<Snowflake>.stride)
+            }
         }
 
         let driftBufferSize = driftVertices.count * MemoryLayout<SnowdriftVertex>.stride
@@ -272,7 +282,7 @@ extension SnowRenderer: MTKViewDelegate {
         renderEncoder.setRenderPipelineState(renderPipeline)
         renderEncoder.setVertexBuffer(particleBuffer, offset: 0, index: 0)
         renderEncoder.setVertexBytes(&uniforms, length: MemoryLayout<SnowUniforms>.stride, index: 1)
-        renderEncoder.drawPrimitives(type: .point, vertexStart: 0, vertexCount: particleCount)
+        renderEncoder.drawPrimitives(type: .point, vertexStart: 0, vertexCount: totalParticleCount)
         if !driftVertices.isEmpty, let driftPipeline = driftPipelineState, let driftBuffer = slot.driftBuffer {
             renderEncoder.setRenderPipelineState(driftPipeline)
             renderEncoder.setVertexBuffer(driftBuffer, offset: 0, index: 0)

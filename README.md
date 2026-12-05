@@ -114,7 +114,7 @@ SnowfallApp/
 │   ├── Settings.swift                 # Codable configuration
 │   ├── Snowflake.swift                # Particle data structure
 │   ├── SnowSimulation.swift           # CPU particle physics and live parameter updates
-│   ├── Snowdrift.swift                # Height-field accumulation and falling snow meshes
+│   ├── Snowdrift.swift                # Height-field accumulation and particle-burst release
 │   ├── SnowRenderPolicy.swift         # Resolution and frame-rate budgets
 │   ├── SnowRenderer.swift             # Metal pipeline manager
 │   └── WindowInfo.swift               # CGWindowListCopyWindowInfo wrapper

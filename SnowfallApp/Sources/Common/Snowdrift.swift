@@ -15,35 +15,26 @@ private struct Snowdrift {
     var id: UInt32
     var frame: CGRect
     var heights: [Float]
-    var fallDistance: Float = 0
-    var fallVelocity: Float = 0
-    var horizontalOffset: Float = 0
-    var opacity: Float = 1
 
     var hasSnow: Bool {
-        heights.contains { $0 > 0.01 }
+        heights.contains { $0 > 0.001 }
     }
 }
 
 final class SnowdriftController {
     private let columnCount = 64
     private let scale: Float
-    private var screenSize: simd_float2
     private var attached: Snowdrift?
-    private var falling: [Snowdrift] = []
+    private var burstSeed = 0
 
-    init(screenSize: simd_float2, scale: Float) {
-        self.screenSize = screenSize
+    init(scale: Float) {
         self.scale = scale
     }
 
-    func resize(screenSize: simd_float2) {
-        self.screenSize = screenSize
-    }
-
-    func update(activeWindow: SnowdriftWindow?, deltaTime: Float, windStrength: Float, isEnabled: Bool) {
+    func update(activeWindow: SnowdriftWindow?, windStrength: Float, isEnabled: Bool) -> [Snowflake] {
+        var released: [Snowflake] = []
         if let current = attached, !isEnabled || activeWindow?.id != current.id {
-            if current.hasSnow { falling.append(current) }
+            if current.hasSnow { released = makeBurst(from: current, windStrength: windStrength) }
             attached = nil
         }
 
@@ -55,22 +46,7 @@ final class SnowdriftController {
                 attached?.frame = activeWindow.frame
             }
         }
-
-        let step = min(deltaTime, 0.1)
-        for index in falling.indices {
-            falling[index].fallVelocity += 700 * scale * step
-            falling[index].fallDistance += falling[index].fallVelocity * step
-            falling[index].horizontalOffset += windStrength * 18 * scale * step
-
-            let drift = falling[index]
-            let top = Float(drift.frame.minY) + drift.fallDistance - 36 * scale
-            let remaining = screenSize.y - top
-            falling[index].opacity = min(1, max(0, remaining / (100 * scale)))
-        }
-        falling.removeAll { drift in
-            let top = Float(drift.frame.minY) + drift.fallDistance - 36 * scale
-            return top > screenSize.y + 40 * scale || drift.opacity <= 0
-        }
+        return released
     }
 
     func deposit(at x: Float, amount: Float) {
@@ -86,53 +62,81 @@ final class SnowdriftController {
     }
 
     func makeVertices() -> [SnowdriftVertex] {
-        let driftCount = (attached == nil ? 0 : 1) + falling.count
+        guard let attached else { return [] }
         var vertices: [SnowdriftVertex] = []
-        vertices.reserveCapacity(driftCount * (columnCount - 1) * 6)
-        if let attached { appendVertices(for: attached, to: &vertices) }
-        for drift in falling { appendVertices(for: drift, to: &vertices) }
+        vertices.reserveCapacity((columnCount - 1) * 6)
+        appendVertices(for: attached, to: &vertices)
         return vertices
     }
 
     private func add(_ amount: Float, to column: Int, heights: inout [Float]) {
         guard heights.indices.contains(column) else { return }
-        heights[column] = min(36 * scale, heights[column] + amount)
+        heights[column] = min(7.2 * scale, heights[column] + amount)
+    }
+
+    private func makeBurst(from drift: Snowdrift, windStrength: Float) -> [Snowflake] {
+        burstSeed += 1
+        let totalMass = drift.heights.reduce(0, +)
+        let logicalMass = totalMass / scale
+        let count = min(400, max(1, Int(logicalMass * 0.85)))
+        let columnWidth = Float(drift.frame.width) / Float(columnCount - 1)
+
+        return (0..<count).map { index in
+            let column = weightedColumn(random: random(index, salt: 0), heights: drift.heights)
+            let x = Float(drift.frame.minX) + Float(column) * columnWidth
+                + (random(index, salt: 1) - 0.5) * columnWidth
+            let y = Float(drift.frame.minY) + 0.4 * scale
+                - random(index, salt: 2) * drift.heights[column]
+            let size = (1.5 + random(index, salt: 3) * 2.5) * scale
+            let velocity = SIMD2(
+                ((random(index, salt: 4) - 0.5) * 0.8 + windStrength * 0.12) * scale,
+                (0.8 + random(index, salt: 5) * 1.2) * scale
+            )
+            let opacity = 0.5 + random(index, salt: 6) * 0.4
+            return Snowflake(position: SIMD2(x, y), velocity: velocity,
+                             color: SIMD4(1, 1, 1, opacity), size: size)
+        }
+    }
+
+    private func weightedColumn(random: Float, heights: [Float]) -> Int {
+        var target = random * heights.reduce(0, +)
+        for (column, height) in heights.enumerated() {
+            target -= height
+            if target <= 0 { return column }
+        }
+        return heights.count - 1
+    }
+
+    private func random(_ index: Int, salt: Int) -> Float {
+        let seed = Float(index * 12 + salt * 37 + burstSeed * 101)
+        let value = sin(seed * 12.9898) * 43758.5453
+        return value - floor(value)
     }
 
     private func appendVertices(for drift: Snowdrift, to vertices: inout [SnowdriftVertex]) {
         let width = Float(drift.frame.width)
         guard width > 0 else { return }
         let minimumX = Float(drift.frame.minX)
-        let base = Float(drift.frame.minY) + 2 * scale + drift.fallDistance
-        let crumbling = min(10 * scale, drift.fallDistance * 0.035)
-        let swaying = min(5 * scale, drift.fallDistance * 0.015)
+        let base = Float(drift.frame.minY) + 0.4 * scale
 
         for column in 0..<(columnCount - 1) {
             let next = column + 1
             let leftHeight = smoothedHeight(at: column, in: drift.heights)
             let rightHeight = smoothedHeight(at: next, in: drift.heights)
-            guard max(leftHeight, rightHeight) > 0.05 else { continue }
+            guard max(leftHeight, rightHeight) > 0.01 else { continue }
 
-            let leftFall = drift.fallDistance > 0 ? sin(Float(column) * 2.17) * crumbling : 0
-            let rightFall = drift.fallDistance > 0 ? sin(Float(next) * 2.17) * crumbling : 0
-            let leftSway = drift.fallDistance > 0 ? sin(Float(column) * 1.31) * swaying : 0
-            let rightSway = drift.fallDistance > 0 ? sin(Float(next) * 1.31) * swaying : 0
             let leftX = minimumX + width * Float(column) / Float(columnCount - 1)
-                + drift.horizontalOffset + leftSway
             let rightX = minimumX + width * Float(next) / Float(columnCount - 1)
-                + drift.horizontalOffset + rightSway
-            let leftBase = base + leftFall
-            let rightBase = base + rightFall
-            let leftTop = leftBase - leftHeight
-            let rightTop = rightBase - rightHeight
-            let topColor = SIMD4<Float>(1, 1, 1, 0.96 * drift.opacity)
-            let bottomColor = SIMD4<Float>(0.91, 0.95, 1, 0.84 * drift.opacity)
+            let leftTop = base - leftHeight
+            let rightTop = base - rightHeight
+            let topColor = SIMD4<Float>(1, 1, 1, 0.96)
+            let bottomColor = SIMD4<Float>(0.91, 0.95, 1, 0.84)
 
             vertices.append(SnowdriftVertex(position: SIMD2(leftX, leftTop), color: topColor))
-            vertices.append(SnowdriftVertex(position: SIMD2(leftX, leftBase), color: bottomColor))
-            vertices.append(SnowdriftVertex(position: SIMD2(rightX, rightBase), color: bottomColor))
+            vertices.append(SnowdriftVertex(position: SIMD2(leftX, base), color: bottomColor))
+            vertices.append(SnowdriftVertex(position: SIMD2(rightX, base), color: bottomColor))
             vertices.append(SnowdriftVertex(position: SIMD2(leftX, leftTop), color: topColor))
-            vertices.append(SnowdriftVertex(position: SIMD2(rightX, rightBase), color: bottomColor))
+            vertices.append(SnowdriftVertex(position: SIMD2(rightX, base), color: bottomColor))
             vertices.append(SnowdriftVertex(position: SIMD2(rightX, rightTop), color: topColor))
         }
     }
