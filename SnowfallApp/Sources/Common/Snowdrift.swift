@@ -24,6 +24,7 @@ private struct Snowdrift {
 final class SnowdriftController {
     private let columnCount = 64
     private let scale: Float
+    private let smoothingWeights: [Float] = [1, 2, 4, 6, 7, 6, 4, 2, 1]
     private var attached: Snowdrift?
     private var burstSeed = 0
 
@@ -31,7 +32,8 @@ final class SnowdriftController {
         self.scale = scale
     }
 
-    func update(activeWindow: SnowdriftWindow?, windStrength: Float, isEnabled: Bool) -> [Snowflake] {
+    func update(activeWindow: SnowdriftWindow?, deltaTime: Float,
+                windStrength: Float, isEnabled: Bool) -> [Snowflake] {
         var released: [Snowflake] = []
         if let current = attached, !isEnabled || activeWindow?.id != current.id {
             if current.hasSnow { released = makeBurst(from: current, windStrength: windStrength) }
@@ -46,7 +48,18 @@ final class SnowdriftController {
                 attached?.frame = activeWindow.frame
             }
         }
+        settle(deltaTime: deltaTime)
         return released
+    }
+
+    private func settle(deltaTime: Float) {
+        guard var drift = attached else { return }
+        let average = drift.heights.reduce(0, +) / Float(columnCount)
+        let blend = min(1, max(0, deltaTime * 0.35))
+        for column in drift.heights.indices {
+            drift.heights[column] += (average - drift.heights[column]) * blend
+        }
+        attached = drift
     }
 
     func deposit(at x: Float, amount: Float) {
@@ -76,17 +89,18 @@ final class SnowdriftController {
 
     private func makeBurst(from drift: Snowdrift, windStrength: Float) -> [Snowflake] {
         burstSeed += 1
-        let totalMass = drift.heights.reduce(0, +)
+        let profile = drift.heights.indices.map { smoothedHeight(at: $0, in: drift.heights) }
+        let totalMass = profile.reduce(0, +)
         let logicalMass = totalMass / scale
         let count = min(400, max(1, Int(logicalMass * 0.85)))
         let columnWidth = Float(drift.frame.width) / Float(columnCount - 1)
 
         return (0..<count).map { index in
-            let column = weightedColumn(random: random(index, salt: 0), heights: drift.heights)
+            let column = weightedColumn(random: random(index, salt: 0), heights: profile)
             let x = Float(drift.frame.minX) + Float(column) * columnWidth
                 + (random(index, salt: 1) - 0.5) * columnWidth
             let y = Float(drift.frame.minY) + 0.4 * scale
-                - random(index, salt: 2) * drift.heights[column]
+                - random(index, salt: 2) * profile[column]
             let size = (1.5 + random(index, salt: 3) * 2.5) * scale
             let velocity = SIMD2(
                 ((random(index, salt: 4) - 0.5) * 0.8 + windStrength * 0.12) * scale,
@@ -142,8 +156,14 @@ final class SnowdriftController {
     }
 
     private func smoothedHeight(at column: Int, in heights: [Float]) -> Float {
-        let previous = heights[max(0, column - 1)]
-        let next = heights[min(columnCount - 1, column + 1)]
-        return (previous + heights[column] * 2 + next) / 4
+        var total: Float = 0
+        for offset in -4...4 {
+            let index = min(columnCount - 1, max(0, column + offset))
+            total += heights[index] * smoothingWeights[offset + 4]
+        }
+        let smoothed = total / smoothingWeights.reduce(0, +)
+        let edgeDistance = min(column, columnCount - 1 - column)
+        let edge = min(1, Float(edgeDistance) / 4)
+        return smoothed * edge * edge * (3 - 2 * edge)
     }
 }

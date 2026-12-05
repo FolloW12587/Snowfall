@@ -31,6 +31,7 @@ struct Uniforms {
     float particleCount;
     float renderScale;
     float fogDensity;
+    float fogTime;
 };
 
 float2 convert_to_metal_coordinates(float2 point, float2 viewSize) {
@@ -48,7 +49,7 @@ float fog_window_visibility(float2 point, constant Uniforms &uniforms) {
     float radius = min(10.0 * displayScale, min(halfSize.x, halfSize.y));
     float2 offset = abs(point - center) - halfSize + radius;
     float distance = length(max(offset, 0.0)) + min(max(offset.x, offset.y), 0.0) - radius;
-    return smoothstep(0.0, 16.0 * displayScale, distance);
+    return smoothstep(0.0, 120.0 * displayScale, distance);
 }
 
 vertex VertexOut vertex_main(const device Snowflake *snowflakes [[buffer(0)]],
@@ -118,16 +119,17 @@ fragment float4 fog_fragment(FogVertexOut fragData [[stage_in]],
     float2 uv = point / uniforms.screenSize;
     float2 aspectUV = float2(uv.x * uniforms.screenSize.x / uniforms.screenSize.y, uv.y);
     float wind = clamp(uniforms.windStrength, 0.0, 5.0);
-    float2 largeFlow = float2(uniforms.time * (0.015 + wind * 0.004), uniforms.time * 0.005);
+    float fogTime = uniforms.fogTime;
+    float2 largeFlow = float2(fogTime * (0.015 + wind * 0.004), fogTime * 0.005);
     float largeNoise = fog_noise(aspectUV * 2.4 + largeFlow);
-    float2 detailFlow = float2(-uniforms.time * 0.012, uniforms.time * 0.018);
+    float2 detailFlow = float2(-fogTime * 0.012, fogTime * 0.018);
     float detailNoise = fog_noise(aspectUV * 7.5 + detailFlow + (largeNoise - 0.5) * 0.35);
     float banks = largeNoise * 0.75 + detailNoise * 0.25;
-    float patches = smoothstep(0.22, 0.78, banks);
-    float modulation = 1.0 + sin(uniforms.time * 0.27) * 0.035
-        + sin(uniforms.time * 0.11 + 1.7) * 0.015;
+    float densityVariation = (banks - 0.5) * 0.14;
+    float modulation = 1.0 + sin(fogTime * 0.27) * 0.035
+        + sin(fogTime * 0.11 + 1.7) * 0.015;
     float verticalGradient = mix(0.94, 1.06, uv.y);
-    float alpha = uniforms.fogDensity * (0.12 + patches * 0.42) * modulation * verticalGradient;
+    float alpha = uniforms.fogDensity * (0.38 + densityVariation) * modulation * verticalGradient;
     alpha *= fog_window_visibility(point, uniforms);
 
     if (alpha < 0.001) discard_fragment();

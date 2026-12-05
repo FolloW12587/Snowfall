@@ -34,7 +34,7 @@ A lightweight menubar app that brings winter magic to your desktop with GPU-acce
   - Size range (1–25)
   - Particle count (100–10,000)
   - Wind strength (0–500)
-  - White fog intensity (0–100%)
+  - White fog intensity (0–100%) and animation speed (0–300%)
   - Optional snowdrift accumulation on focused windows
 - **Privacy-Focused** — All processing happens locally; no data collection
 

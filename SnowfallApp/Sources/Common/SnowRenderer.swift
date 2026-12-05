@@ -18,6 +18,7 @@ struct SnowUniforms {
     var particleCount: Float
     var renderScale: Float
     var fogDensity: Float
+    var fogTime: Float
 }
 
 final class SnowRenderer: NSObject {
@@ -52,6 +53,7 @@ final class SnowRenderer: NSObject {
     private var lastWindowCheckTime: TimeInterval = 0
     private let windowCheckInterval: TimeInterval = 0.5
     private var lastDrawTime: CFTimeInterval = CACurrentMediaTime()
+    private var fogAnimationTime: Float = 0
 
     init(mtkView: MTKView, screenRect: CGRect, globalRect: CGRect, backingScaleFactor: CGFloat) {
         super.init()
@@ -168,7 +170,8 @@ final class SnowRenderer: NSObject {
             isWindowInteractionEnabled: Settings.shared.windowInteraction,
             particleCount: Float(particleCount),
             renderScale: renderScale,
-            fogDensity: Settings.shared.fogDensity
+            fogDensity: Settings.shared.fogDensity,
+            fogTime: fogAnimationTime
         )
     }
 
@@ -221,6 +224,7 @@ extension SnowRenderer: MTKViewDelegate {
         let currentTime = CACurrentMediaTime()
         let deltaTime = Float(min(currentTime - lastDrawTime, 0.1))
         lastDrawTime = currentTime
+        fogAnimationTime += deltaTime * Settings.shared.fogSpeed
 
         var uniforms = makeCurrentUniforms()
         uniforms.deltaTime = deltaTime
@@ -236,7 +240,7 @@ extension SnowRenderer: MTKViewDelegate {
         } else {
             driftWindow = nil
         }
-        let burst = snowdrifts.update(activeWindow: driftWindow,
+        let burst = snowdrifts.update(activeWindow: driftWindow, deltaTime: deltaTime,
                                       windStrength: Settings.shared.windStrength,
                                       isEnabled: accumulationEnabled)
         releasedSnowflakes.append(contentsOf: burst)

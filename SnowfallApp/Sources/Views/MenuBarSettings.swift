@@ -11,6 +11,7 @@ struct MenuBarSettings: View {
     @State private var snowAccumulationEnabled: Bool = Settings.shared.snowAccumulationEnabled
     @State private var windStrength: Float = Settings.shared.windStrength * 100
     @State private var fogDensity: Float = Settings.shared.fogDensity * 100
+    @State private var fogSpeed: Float = Settings.shared.fogSpeed * 100
     @State private var displayMode: DisplayMode = Settings.shared.displayMode
     @State private var selectedDisplays: Set<String> = Settings.shared.selectedMonitors
     
@@ -138,6 +139,17 @@ struct MenuBarSettings: View {
                     .foregroundStyle(.secondary)
             }
 
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Скорость пелены")
+                    Spacer()
+                    Text("\(Int(fogSpeed))%")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+                Slider(value: $fogSpeed, in: 0...300)
+            }
+
             Divider()
 
             Toggle("Взаимодействие с окнами", isOn: $windowInteraction)
@@ -192,6 +204,7 @@ struct MenuBarSettings: View {
         .onChange(of: maxSnowflakes) { _ in updateSettings() }
         .onChange(of: windStrength) { _ in updateSettings() }
         .onChange(of: fogDensity) { _ in updateSettings() }
+        .onChange(of: fogSpeed) { _ in updateSettings() }
         .onChange(of: windowInteraction) { val in
             Settings.shared.windowInteraction = val
             Settings.shared.save()
@@ -236,6 +249,7 @@ struct MenuBarSettings: View {
         Settings.shared.maxSnowflakes = Int(maxSnowflakes)
         Settings.shared.windStrength = windStrength / 100
         Settings.shared.fogDensity = fogDensity / 100
+        Settings.shared.fogSpeed = fogSpeed / 100
         Settings.shared.displayMode = displayMode
         Settings.shared.selectedMonitors = selectedDisplays
         Settings.shared.save()
@@ -253,6 +267,7 @@ struct MenuBarSettings: View {
         snowAccumulationEnabled = s.snowAccumulationEnabled
         windStrength = s.windStrength * 100
         fogDensity = s.fogDensity * 100
+        fogSpeed = s.fogSpeed * 100
         displayMode = s.displayMode
         selectedDisplays = s.selectedMonitors
         

@@ -27,12 +27,13 @@ final class Settings: Codable {
     var meltingSpeed: Float = 0.05
     var windowInteraction: Bool = true
     var fogDensity: Float = 0
+    var fogSpeed: Float = 1.5
     var snowAccumulationEnabled: Bool = false
 
     private enum CodingKeys: String, CodingKey {
         case currentPreset, isPaused, displayMode, selectedMonitors, pauseInFullscreen
         case snowflakeSizeRange, maxSnowflakes, snowflakeSpeedRange, windStrength, meltingSpeed
-        case windowInteraction, fogDensity, snowAccumulationEnabled
+        case windowInteraction, fogDensity, fogSpeed, snowAccumulationEnabled
     }
 
     private init() {
@@ -53,6 +54,7 @@ final class Settings: Codable {
         meltingSpeed = try values.decodeIfPresent(Float.self, forKey: .meltingSpeed) ?? 0.05
         windowInteraction = try values.decodeIfPresent(Bool.self, forKey: .windowInteraction) ?? true
         fogDensity = try values.decodeIfPresent(Float.self, forKey: .fogDensity) ?? 0
+        fogSpeed = try values.decodeIfPresent(Float.self, forKey: .fogSpeed) ?? 1.5
         snowAccumulationEnabled = try values.decodeIfPresent(Bool.self, forKey: .snowAccumulationEnabled) ?? false
     }
 
@@ -93,6 +95,7 @@ final class Settings: Codable {
         windowInteraction = settings.windowInteraction
         selectedMonitors = settings.selectedMonitors
         fogDensity = settings.fogDensity
+        fogSpeed = settings.fogSpeed
         snowAccumulationEnabled = settings.snowAccumulationEnabled
     }
 }
