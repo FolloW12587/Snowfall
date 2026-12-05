@@ -8,7 +8,9 @@ struct MenuBarSettings: View {
     @State private var maxSize: Float = Settings.shared.snowflakeSizeRange.upperBound
     @State private var maxSnowflakes: Float = Float(Settings.shared.maxSnowflakes)
     @State private var windowInteraction: Bool = Settings.shared.windowInteraction
+    @State private var snowAccumulationEnabled: Bool = Settings.shared.snowAccumulationEnabled
     @State private var windStrength: Float = Settings.shared.windStrength * 100
+    @State private var fogDensity: Float = Settings.shared.fogDensity * 100
     @State private var displayMode: DisplayMode = Settings.shared.displayMode
     @State private var selectedDisplays: Set<String> = Settings.shared.selectedMonitors
     
@@ -120,9 +122,30 @@ struct MenuBarSettings: View {
                 }
             }
 
+            // --- FOG ---
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Белая пелена")
+                    Spacer()
+                    Text("\(Int(fogDensity))%")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+
+                Slider(value: $fogDensity, in: 0...100)
+                Text("Не затемняет активное окно")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             Divider()
 
             Toggle("Взаимодействие с окнами", isOn: $windowInteraction)
+            Toggle("Накопление сугробов", isOn: $snowAccumulationEnabled)
+                .disabled(!windowInteraction)
+            Text("Снег собирается на верхней кромке активного окна")
+                .font(.caption)
+                .foregroundStyle(.secondary)
             
             VStack(alignment: .leading, spacing: 4) {
                 Picker(selection: $displayMode, label: Text("Мониторы:")) {
@@ -168,8 +191,13 @@ struct MenuBarSettings: View {
         .onChange(of: maxSize) { _ in updateSettings() }
         .onChange(of: maxSnowflakes) { _ in updateSettings() }
         .onChange(of: windStrength) { _ in updateSettings() }
+        .onChange(of: fogDensity) { _ in updateSettings() }
         .onChange(of: windowInteraction) { val in
             Settings.shared.windowInteraction = val
+            Settings.shared.save()
+        }
+        .onChange(of: snowAccumulationEnabled) { val in
+            Settings.shared.snowAccumulationEnabled = val
             Settings.shared.save()
         }
         .onChange(of: selectedDisplays) { _ in
@@ -207,6 +235,7 @@ struct MenuBarSettings: View {
         Settings.shared.snowflakeSizeRange = minSize...maxSize
         Settings.shared.maxSnowflakes = Int(maxSnowflakes)
         Settings.shared.windStrength = windStrength / 100
+        Settings.shared.fogDensity = fogDensity / 100
         Settings.shared.displayMode = displayMode
         Settings.shared.selectedMonitors = selectedDisplays
         Settings.shared.save()
@@ -221,9 +250,11 @@ struct MenuBarSettings: View {
         maxSize = s.snowflakeSizeRange.upperBound
         maxSnowflakes = Float(s.maxSnowflakes)
         windowInteraction = s.windowInteraction
+        snowAccumulationEnabled = s.snowAccumulationEnabled
         windStrength = s.windStrength * 100
+        fogDensity = s.fogDensity * 100
         displayMode = s.displayMode
-        selectedDisplays = selectedDisplays
+        selectedDisplays = s.selectedMonitors
         
         allDisplays = NSScreen.screens.map(\.localizedName)
     }

@@ -1,45 +1,35 @@
 import Cocoa
 import CoreGraphics
+import QuartzCore
+
+struct ActiveWindowInfo: Equatable {
+    var id: UInt32
+    var frame: CGRect
+}
 
 class WindowInfo {
-    private let statusBarSize = 38.0
-    private let lauchpadLayer = 27
+    static let shared = WindowInfo()
+    private let launchpadLayer = 27
+    private var lastCheckTime: CFTimeInterval = -.infinity
+    private var cachedWindow: ActiveWindowInfo?
 
-//    func getActiveWindowRect() -> CGRect? {
-//        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
-//        guard let windowListInfo = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else { return nil }
-//
-//        guard !isLaunchpadVisible() else { return nil }
-//
-//        for windowInfo in windowListInfo {
-//            guard let layer = windowInfo[kCGWindowLayer as String] as? Int,
-//                  layer == 0,
-//                  let windowBounds = windowInfo[kCGWindowBounds as String] as? [String: Any],
-//                  let x = windowBounds["X"] as? CGFloat,
-//                  let y = windowBounds["Y"] as? CGFloat,
-//                  let width = windowBounds["Width"] as? CGFloat else { continue }
-//
-//            if !(x == 0 && (y == statusBarSize || y == 0)) && width >= 50 {
-//                return CGRect(x: x, y: y, width: width, height: 50.0)
-//            } else {
-//                return nil
-//            }
-//        }
-//        return nil
-//    }
-    
-    func frontmostAppPID() -> pid_t? {
-        NSWorkspace.shared.frontmostApplication?.processIdentifier
+    func getActiveWindow() -> ActiveWindowInfo? {
+        let now = CACurrentMediaTime()
+        if now - lastCheckTime < 0.5 { return cachedWindow }
+        lastCheckTime = now
+        cachedWindow = queryActiveWindow()
+        return cachedWindow
     }
-    
+
     func getActiveWindowRect() -> CGRect? {
-        guard let activePID = frontmostAppPID(),
-              !isLaunchpadVisible()
-        else { return nil }
+        getActiveWindow()?.frame
+    }
 
+    private func queryActiveWindow() -> ActiveWindowInfo? {
+        guard let activePID = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return nil }
         let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
-
-        guard let windowList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]]
+        guard let windowList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]],
+              !isLaunchpadVisible(in: windowList)
         else { return nil }
 
         for window in windowList {
@@ -55,35 +45,29 @@ class WindowInfo {
                 let height = bounds["Height"] as? CGFloat
             else { continue }
 
-            // отсекаем hover / tooltip окна
             guard width > 150, height > 150 else { continue }
-            
             let alpha = window[kCGWindowAlpha as String] as? CGFloat ?? 1
             guard alpha > 0.9 else { continue }
-            
             guard window[kCGWindowIsOnscreen as String] as? Bool == true else { continue }
+            guard let number = window[kCGWindowNumber as String] as? NSNumber else { continue }
 
-            return CGRect(x: x, y: y, width: width, height: height)
+            return ActiveWindowInfo(id: number.uint32Value,
+                                    frame: CGRect(x: x, y: y, width: width, height: height))
         }
-
         return nil
     }
 
-    func isLaunchpadVisible() -> Bool {
-        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
-        let windowList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] ?? []
-
+    private func isLaunchpadVisible(in windowList: [[String: Any]]) -> Bool {
         for window in windowList {
-            if let ownerName = window["kCGWindowOwnerName"] as? String, ownerName == "Dock",
-               let layer = window["kCGWindowLayer"] as? Int {
-                if layer == lauchpadLayer {
-                    return true
-                }
+            if let ownerName = window[kCGWindowOwnerName as String] as? String, ownerName == "Dock",
+               let layer = window[kCGWindowLayer as String] as? Int,
+               layer == launchpadLayer {
+                return true
             }
         }
         return false
     }
-    
+
     func cast(from global: CGRect, to local: CGRect, point: CGPoint) -> CGPoint {
         let x = point.x - local.origin.x
         let y = point.y - (global.height - (local.origin.y + local.height))

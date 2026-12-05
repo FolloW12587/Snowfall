@@ -53,14 +53,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         
         let window = NSWindow(contentRect: screenRect, styleMask: [.borderless], backing: .buffered, defer: false)
         
-        let metalController = MetalSnowViewController(screenRect: screenRect, globalRect: globalRect)
+        let metalController = MetalSnowViewController(screenRect: screenRect, globalRect: globalRect,
+                                                     backingScaleFactor: screen.backingScaleFactor)
         window.contentViewController = metalController
         
         window.isOpaque = false
         window.hasShadow = false
         window.backgroundColor = .clear
         window.level = .screenSaver
-        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .transient, .stationary]
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenPrimary, .ignoresCycle, .stationary]
         window.ignoresMouseEvents = true
         window.isReleasedWhenClosed = false
         window.setFrame(screenRect, display: true)

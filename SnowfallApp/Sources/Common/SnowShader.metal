@@ -6,6 +6,7 @@ struct Snowflake {
     float2 velocity;
     float4 color;
     float size;
+    bool hasLanded;
 };
 
 struct VertexOut {
@@ -27,95 +28,14 @@ struct Uniforms {
     float maxSpeed;
     bool isWindowInteractionEnabled;
     float particleCount;
+    float renderScale;
+    float fogDensity;
 };
-
-float random(uint seed, float time) {
-    return fract(sin(float(seed) * 12.9898 + time) * 43758.5453);
-}
-
-kernel void initializeSnowflakes(device Snowflake *snowflakes [[buffer(0)]],
-                                  constant Uniforms &uniforms [[buffer(1)]],
-                                  uint id [[thread_position_in_grid]]) {
-    device Snowflake &flake = snowflakes[id];
-    
-    float rndX = random(id, uniforms.time);
-    float rndY = random(id * 2, uniforms.time);
-    float widthSpread = uniforms.screenSize.x + 400.0;
-    
-    flake.position.x = (rndX * widthSpread) - 200.0;
-    flake.position.y = rndY * uniforms.screenSize.y;
-    
-    float sizeRange = uniforms.maxSize - uniforms.minSize;
-    flake.size = uniforms.minSize + random(id + 1, uniforms.time) * sizeRange;
-    
-    float speedRange = uniforms.maxSpeed - uniforms.minSpeed;
-    float speed = uniforms.minSpeed + random(id + 3, uniforms.time) * speedRange;
-    flake.velocity = float2(0, speed);
-    
-    float opacity = max(0.2, flake.size / uniforms.maxSize);
-    flake.color = float4(1.0, 1.0, 1.0, opacity);
-}
-
-kernel void updateSnowflakes(device Snowflake *snowflakes [[buffer(0)]],
-                              constant Uniforms &uniforms [[buffer(1)]],
-                              uint id [[thread_position_in_grid]]) {
-    if (float(id) >= uniforms.particleCount) return;
-    
-    device Snowflake &flake = snowflakes[id];
-    float timeFactor = uniforms.deltaTime * 60.0;
-    
-    bool isOnWindow = false;
-    if (uniforms.isWindowInteractionEnabled) {
-        isOnWindow = (flake.position.x >= uniforms.windowRect.x &&
-            flake.position.x <= uniforms.windowRect.x + uniforms.windowRect.z &&
-            flake.position.y >= uniforms.windowRect.y &&
-            flake.position.y <= uniforms.windowRect.y + uniforms.windowRect.w);
-    }
-    
-    if (isOnWindow) {
-        flake.position += flake.velocity * 0.1 * timeFactor;
-        float meltSpeed = 0.1 * timeFactor;
-        flake.size -= meltSpeed;
-        
-        if (flake.size <= 0.5) {
-            flake.position.y = -10.0;
-            float rnd = random(id, uniforms.time);
-            float widthSpread = uniforms.screenSize.x + 400.0;
-            flake.position.x = (rnd * widthSpread) - 200.0;
-            
-            float sizeRange = uniforms.maxSize - uniforms.minSize;
-            flake.size = uniforms.minSize + random(id + 1, uniforms.time) * sizeRange;
-        }
-        return;
-    }
-    flake.position += flake.velocity * timeFactor;
-    flake.position.x += (uniforms.windStrength * (flake.size * 0.05)) * timeFactor;
-    
-    float2 mouseDir = flake.position - uniforms.mousePosition;
-    float influenceRadius = 50.0;
-    float dist = length(mouseDir);
-    if (dist < influenceRadius) {
-        float force = (influenceRadius - dist) / influenceRadius;
-        flake.position += normalize(mouseDir) * force * 20.0 * timeFactor;
-    }
-    
-    if (flake.position.y > uniforms.screenSize.y + flake.size) {
-        flake.position.y = -flake.size;
-        float rnd = random(id, uniforms.time);
-        float widthSpread = uniforms.screenSize.x + 400.0;
-        flake.position.x = (rnd * widthSpread) - 200.0;
-    }
-    
-    if (flake.position.x > uniforms.screenSize.x + 200.0) {
-        flake.position.x = -100.0;
-    } else if (flake.position.x < -200.0) {
-        flake.position.x = uniforms.screenSize.x + 100.0;
-    }
-}
 
 float2 convert_to_metal_coordinates(float2 point, float2 viewSize) {
     float2 inverseViewSize = 1.0 / viewSize;
-    return float2((2.0f * point.x * inverseViewSize.x) - 1.0f, (2.0f * -point.y * inverseViewSize.y) + 1.0f);
+    return float2((2.0f * point.x * inverseViewSize.x) - 1.0f,
+                  (2.0f * -point.y * inverseViewSize.y) + 1.0f);
 }
 
 vertex VertexOut vertex_main(const device Snowflake *snowflakes [[buffer(0)]],
@@ -124,7 +44,7 @@ vertex VertexOut vertex_main(const device Snowflake *snowflakes [[buffer(0)]],
     VertexOut out;
     float2 pos = convert_to_metal_coordinates(snowflakes[vertexID].position, uniforms.screenSize);
     out.position = float4(pos, 0, 1);
-    out.pointSize = snowflakes[vertexID].size;
+    out.pointSize = snowflakes[vertexID].size * uniforms.renderScale;
     out.color = snowflakes[vertexID].color;
     return out;
 }
@@ -138,4 +58,77 @@ fragment float4 fragment_main(VertexOut fragData [[stage_in]],
 
     float finalAlpha = fragData.color.a * alpha;
     return float4(fragData.color.rgb * finalAlpha, finalAlpha);
+}
+
+struct FogVertexOut {
+    float4 position [[position]];
+};
+
+vertex FogVertexOut fog_vertex(uint vertexID [[vertex_id]]) {
+    const float2 positions[3] = { float2(-1, -1), float2(3, -1), float2(-1, 3) };
+    FogVertexOut out;
+    out.position = float4(positions[vertexID], 0, 1);
+    return out;
+}
+
+float fog_hash(float2 point) {
+    float3 p3 = fract(float3(point.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+float fog_noise(float2 point) {
+    float2 cell = floor(point);
+    float2 local = fract(point);
+    local = local * local * (3.0 - 2.0 * local);
+    float a = fog_hash(cell);
+    float b = fog_hash(cell + float2(1, 0));
+    float c = fog_hash(cell + float2(0, 1));
+    float d = fog_hash(cell + float2(1, 1));
+    return mix(mix(a, b, local.x), mix(c, d, local.x), local.y);
+}
+
+fragment float4 fog_fragment(FogVertexOut fragData [[stage_in]],
+                              constant Uniforms &uniforms [[buffer(1)]]) {
+    if (uniforms.fogDensity <= 0.0) discard_fragment();
+
+    float2 point = fragData.position.xy / uniforms.renderScale;
+    float2 uv = point / uniforms.screenSize;
+    float noise = fog_noise(uv * float2(9.0, 6.0) + float2(uniforms.time * 0.025, 0.0));
+    float alpha = uniforms.fogDensity * (0.38 + noise * 0.16);
+
+    if (uniforms.isWindowInteractionEnabled && uniforms.windowRect.z > 0.0) {
+        float2 minimum = uniforms.windowRect.xy;
+        float2 maximum = minimum + uniforms.windowRect.zw;
+        float2 distance = max(max(minimum - point, point - maximum), 0.0);
+        float feather = 28.0 * uniforms.screenSize.y / 1080.0;
+        alpha *= smoothstep(0.0, feather, length(distance));
+    }
+
+    if (alpha < 0.001) discard_fragment();
+    return float4(0.94, 0.97, 1.0, alpha);
+}
+
+struct SnowdriftVertex {
+    float2 position;
+    float4 color;
+};
+
+struct SnowdriftVertexOut {
+    float4 position [[position]];
+    float4 color;
+};
+
+vertex SnowdriftVertexOut drift_vertex(const device SnowdriftVertex *vertices [[buffer(0)]],
+                                        constant Uniforms &uniforms [[buffer(1)]],
+                                        uint vertexID [[vertex_id]]) {
+    SnowdriftVertexOut out;
+    float2 position = convert_to_metal_coordinates(vertices[vertexID].position, uniforms.screenSize);
+    out.position = float4(position, 0, 1);
+    out.color = vertices[vertexID].color;
+    return out;
+}
+
+fragment float4 drift_fragment(SnowdriftVertexOut fragData [[stage_in]]) {
+    return fragData.color;
 }
