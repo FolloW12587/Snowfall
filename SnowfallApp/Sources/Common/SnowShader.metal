@@ -168,11 +168,19 @@ kernel void update_snowflakes(device Snowflake *flakes [[buffer(0)]],
         && flake.position.y <= u.windowRect.y + u.windowRect.w;
 
     if (onWindow) {
-        if (accumulate != 0 && !flake.hasLanded) {
-            float fraction = (flake.position.x - u.windowRect.x) / max(u.windowRect.z, 1.0);
-            uint bin = min(kLandingBinCount - 1, uint(max(fraction, 0.0) * float(kLandingBinCount)));
-            // Fixed point: 1/1000 of a size unit.
-            atomic_fetch_add_explicit(&landings[bin], uint(flake.size * 1000.0), memory_order_relaxed);
+        if (!flake.hasLanded) {
+            // Only flakes that just came in over the top edge can settle, and only some
+            // of them stick, so the drift builds up unevenly.
+            float depthIntoWindow = flake.position.y - u.windowRect.y;
+            bool cameOverTop = depthIntoWindow <= max(flake.velocity.y, 1.0) * step * 2.0 + flake.size;
+            bool sticks = random01(id, 9, u.time) < 0.4;
+            if (accumulate != 0 && cameOverTop && sticks) {
+                float fraction = (flake.position.x - u.windowRect.x) / max(u.windowRect.z, 1.0);
+                uint bin = min(kLandingBinCount - 1, uint(max(fraction, 0.0) * float(kLandingBinCount)));
+                // Fixed point: size² in 1/100 units.
+                atomic_fetch_add_explicit(&landings[bin], uint(flake.size * flake.size * 100.0),
+                                          memory_order_relaxed);
+            }
             flake.hasLanded = true;
         }
         flake.position += flake.velocity * (0.1 * step);
@@ -239,6 +247,20 @@ fragment float4 fragment_main(VertexOut fragData [[stage_in]],
 
     float finalAlpha = fragData.color.a * alpha;
     return float4(fragData.color.rgb * finalAlpha, finalAlpha);
+}
+
+// Clumps and powder falling from a snowdrift. They are not part of the snowfall's size range,
+// so their edge softness is passed in `velocity.x`.
+vertex VertexOut released_vertex(const device Snowflake *particles [[buffer(0)]],
+                                 constant Uniforms &uniforms [[buffer(1)]],
+                                 uint vertexID [[vertex_id]]) {
+    VertexOut out;
+    Snowflake particle = particles[vertexID];
+    out.position = float4(convert_to_metal_coordinates(particle.position, uniforms.screenSize), 0, 1);
+    out.pointSize = max(particle.size * uniforms.renderScale, 1.0);
+    out.color = particle.color;
+    out.softness = particle.velocity.x;
+    return out;
 }
 
 // MARK: - Far layer
@@ -359,27 +381,89 @@ fragment float4 veil_fragment(VeilVertexOut in [[stage_in]],
 }
 
 // MARK: - Snowdrifts
+// One quad above the window's top edge; the surface is interpolated from the height field
+// per pixel, so the edge is smooth and antialiased regardless of the column spacing.
 
-struct SnowdriftVertex {
-    float2 position;
-    float4 color;
+// Must match SnowdriftParams in Snowdrift.swift.
+struct DriftParams {
+    float2 origin;          // x: window left edge, y: window top edge
+    float width;
+    float columnCount;
+    float maxHeight;
+    float cornerRadius;
 };
 
-struct SnowdriftVertexOut {
+struct DriftVertexOut {
     float4 position [[position]];
-    float4 color;
 };
 
-vertex SnowdriftVertexOut drift_vertex(const device SnowdriftVertex *vertices [[buffer(0)]],
-                                        constant Uniforms &uniforms [[buffer(1)]],
-                                        uint vertexID [[vertex_id]]) {
-    SnowdriftVertexOut out;
-    float2 position = convert_to_metal_coordinates(vertices[vertexID].position, uniforms.screenSize);
-    out.position = float4(position, 0, 1);
-    out.color = vertices[vertexID].color;
+vertex DriftVertexOut drift_vertex(constant Uniforms &u [[buffer(1)]],
+                                   constant DriftParams &p [[buffer(2)]],
+                                   uint vertexID [[vertex_id]]) {
+    float pad = 2.0 / u.renderScale;
+    float left = p.origin.x - pad;
+    float right = p.origin.x + p.width + pad;
+    float top = p.origin.y - p.maxHeight - pad;
+    float bottom = p.origin.y + p.cornerRadius + pad;
+    float2 corners[4] = { float2(left, top), float2(right, top), float2(left, bottom), float2(right, bottom) };
+    DriftVertexOut out;
+    out.position = float4(convert_to_metal_coordinates(corners[vertexID], u.screenSize), 0, 1);
     return out;
 }
 
-fragment float4 drift_fragment(SnowdriftVertexOut fragData [[stage_in]]) {
-    return fragData.color;
+/// Catmull-Rom interpolation of the height field; also returns the slope (dh/dx).
+float drift_height(constant float *heights, constant DriftParams &p, float x, thread float &slope) {
+    int last = int(p.columnCount) - 1;
+    float columnWidth = p.width / max(float(last), 1.0);
+    float u = clamp((x - p.origin.x) / columnWidth, 0.0, float(last));
+    int i = min(int(floor(u)), max(last - 1, 0));
+    float t = u - float(i);
+    float h0 = heights[max(i - 1, 0)];
+    float h1 = heights[i];
+    float h2 = heights[min(i + 1, last)];
+    float h3 = heights[min(i + 2, last)];
+    float a = -0.5 * h0 + 1.5 * h1 - 1.5 * h2 + 0.5 * h3;
+    float b = h0 - 2.5 * h1 + 2.0 * h2 - 0.5 * h3;
+    float c = -0.5 * h0 + 0.5 * h2;
+    slope = ((3.0 * a * t + 2.0 * b) * t + c) / columnWidth;
+    return max(((a * t + b) * t + c) * t + h1, 0.0);
+}
+
+/// The window's top edge, following its rounded corners.
+float drift_base(float x, constant DriftParams &p) {
+    float r = p.cornerRadius;
+    float edgeDistance = min(x - p.origin.x, p.origin.x + p.width - x);
+    if (edgeDistance >= r) return p.origin.y;
+    float k = r - edgeDistance;
+    return p.origin.y + r - sqrt(max(r * r - k * k, 0.0));
+}
+
+fragment float4 drift_fragment(DriftVertexOut in [[stage_in]],
+                               constant float *heights [[buffer(0)]],
+                               constant Uniforms &u [[buffer(1)]],
+                               constant DriftParams &p [[buffer(2)]]) {
+    float2 point = in.position.xy / u.renderScale;
+    if (point.x < p.origin.x || point.x > p.origin.x + p.width) discard_fragment();
+    float slope;
+    float height = drift_height(heights, p, point.x, slope);
+    if (height < 0.25) discard_fragment();
+
+    float pixel = 1.0 / u.renderScale;
+    float base = drift_base(point.x, p);
+    float top = base - height;
+    float topCoverage = saturate((point.y - top) / (pixel * sqrt(1.0 + slope * slope)) + 0.5);
+    float bottomCoverage = saturate((base - point.y) / pixel + 1.0);
+    // The first thin layer fades in rather than appearing as a hard line.
+    float coverage = topCoverage * bottomCoverage * smoothstep(0.25, 2.5, height);
+    if (coverage < 0.004) discard_fragment();
+
+    float depth = saturate((point.y - top) / max(height, 1.0));
+    float3 color = mix(float3(1.0), float3(0.84, 0.89, 0.97), smoothstep(0.15, 1.0, depth));
+    // Contact shadow where the snow sits on the window.
+    color *= mix(1.0, 0.86, smoothstep(base - 3.0 * pixel, base, point.y));
+    // Grain and sparkles fixed to the snow, so they move with the window.
+    float grain = veil_hash(floor(float2(point.x - p.origin.x, point.y - base) / 1.5));
+    color *= 0.97 + 0.06 * grain;
+    if (grain > 0.985 && depth < 0.6) color = float3(1.0);
+    return float4(color, 0.96 * coverage);
 }

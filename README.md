@@ -21,8 +21,8 @@ A lightweight menubar app that brings winter magic to your desktop with GPU-acce
 
 ### Core Functionality
 - **🎨 GPU-Accelerated Rendering** — Powered by Metal for smooth performance with thousands of particles
-- **🪟 Window Collision Physics** — Snowflakes melt on window borders, with optional snowdrifts that fall when focus changes
-- **🌫️ Visibility Fog** — Adjustable white haze with a transparent cutout for the focused window
+- **🪟 Window Collision Physics** — Snowflakes melt on window borders, with optional lumpy snowdrifts that collapse when focus changes and can be shaken off
+- **🌫️ Snowfall Depth** — A layer of distant snow and a haze that drifts with the snowfall, cut out exactly at the focused window
 - **🖱️ Mouse Interaction** — Snowflakes react dynamically to cursor movement
 - **🌬️ Wind Simulation** — Adjustable wind strength affects snowflake trajectories
 - **🖥️ Multi-Monitor Support** — Works seamlessly across all connected displays
@@ -34,7 +34,7 @@ A lightweight menubar app that brings winter magic to your desktop with GPU-acce
   - Size range (1–25)
   - Particle count (100–10,000)
   - Wind strength (0–500)
-  - White fog intensity (0–100%) and animation speed (0–300%)
+  - Haze and distant snow density (0–100%) and haze speed (0–300%)
   - Optional snowdrift accumulation on focused windows
 - **Privacy-Focused** — All processing happens locally; no data collection
 
@@ -99,7 +99,7 @@ Toggle collision physics for performance-critical workflows. When enabled:
 
 ### Technology Stack
 - **Language**: Swift 5.9+ with SwiftUI
-- **Graphics**: Metal API for rendering particles, fog and snowdrift meshes
+- **Graphics**: Metal API for rendering particles, haze and snowdrift height fields
 - **Physics**: Custom particle system with SIMD2 vectors
 - **Platform**: macOS 11.0+ (Big Sur and later)
 
@@ -113,18 +113,18 @@ SnowfallApp/
 │   │   └── MetalSnowViewController.swift  # MTKView controller
 │   ├── Settings.swift                 # Codable configuration
 │   ├── Snowflake.swift                # Particle data structure
-│   ├── SnowSimulation.swift           # CPU physics for particles released from snowdrifts
-│   ├── Snowdrift.swift                # Height-field accumulation and particle-burst release
+│   ├── Snowdrift.swift                # Snowdrift height field, collapse, shake-off and falling clumps
 │   ├── SnowRenderPolicy.swift         # Resolution and frame-rate budgets
 │   ├── SnowRenderer.swift             # Metal pipeline manager
 │   └── WindowInfo.swift               # CGWindowListCopyWindowInfo wrapper
 ├── SnowfallApp.swift                  # App entry point
-└── SnowShader.metal                   # Particle, fog and snowdrift shaders
+└── SnowShader.metal                   # Simulation kernels, snowflake, far-snow, haze and snowdrift shaders
 ```
 
 ### Performance Optimization
 - **GPU Simulation**: Snowfall lives in one GPU buffer updated by a compute kernel; landings on the active window are binned on the GPU and read back from completed frames only
-- **Height-Field Snowdrifts**: 64 columns per window instead of additional accumulated particles
+- **Height-Field Snowdrifts**: One column per 2 pt with angle-of-repose sliding, drawn as a single quad interpolated per pixel
+- **Stateless Far Snow**: Distant flakes are positioned from their index and time, with no simulation or buffers
 - **Window Tracking**: The active window is resolved every 500ms or on app activation; its position is refreshed every frame while it may be moving (mouse held or recently moved) and 10 times a second otherwise, shared between displays
 - **Frame Budget**: 60 FPS, reduced to 30 FPS for low power or serious thermal states; frames are skipped rather than blocking the main thread
 - **Point Primitives**: Efficient anti-aliased circles via fragment shader

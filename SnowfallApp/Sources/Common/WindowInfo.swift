@@ -5,6 +5,8 @@ import QuartzCore
 struct ActiveWindowInfo: Equatable {
     var id: UInt32
     var frame: CGRect
+    /// When `frame` was queried from the window server.
+    var sampleTime: CFTimeInterval
 }
 
 /// Tracks the focused window. Which window is active is resolved with a full window-list
@@ -43,6 +45,7 @@ final class WindowInfo {
             lastFrameRefreshTime = now
             if let frame = queryFrame(of: window.id) {
                 cachedWindow?.frame = frame
+                cachedWindow?.sampleTime = now
             } else {
                 // Closed, minimized or moved off-screen: find the new active window right away.
                 scan(at: now)
@@ -105,7 +108,8 @@ final class WindowInfo {
             guard let number = window[kCGWindowNumber as String] as? NSNumber else { continue }
 
             return ActiveWindowInfo(id: number.uint32Value,
-                                    frame: CGRect(x: x, y: y, width: width, height: height))
+                                    frame: CGRect(x: x, y: y, width: width, height: height),
+                                    sampleTime: CACurrentMediaTime())
         }
         return nil
     }

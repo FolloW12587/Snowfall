@@ -45,6 +45,7 @@ final class SnowRenderer: NSObject {
     private var farPipelineState: MTLRenderPipelineState!
     private var veilPipelineState: MTLRenderPipelineState!
     private var driftPipelineState: MTLRenderPipelineState!
+    private var releasedPipelineState: MTLRenderPipelineState!
     private var initPipelineState: MTLComputePipelineState?
     private var updatePipelineState: MTLComputePipelineState?
     private var rescalePipelineState: MTLComputePipelineState?
@@ -81,6 +82,7 @@ final class SnowRenderer: NSObject {
 
     private var cachedWindowRect: CGRect = .zero
     private var cachedWindowID: UInt32?
+    private var cachedWindowSampleTime: CFTimeInterval = 0
     private var lastDrawTime: CFTimeInterval = CACurrentMediaTime()
     private var fogAnimationTime: Float = 0
     /// Clocks accumulated in Double so long sessions don't lose precision.
@@ -136,6 +138,7 @@ final class SnowRenderer: NSObject {
         farPipelineState = nil
         veilPipelineState = nil
         driftPipelineState = nil
+        releasedPipelineState = nil
         initPipelineState = nil
         updatePipelineState = nil
         rescalePipelineState = nil
@@ -204,6 +207,10 @@ final class SnowRenderer: NSObject {
             pipelineDescriptor.vertexFunction = library?.makeFunction(name: "drift_vertex")
             pipelineDescriptor.fragmentFunction = library?.makeFunction(name: "drift_fragment")
             driftPipelineState = try device.makeRenderPipelineState(descriptor: pipelineDescriptor)
+
+            pipelineDescriptor.vertexFunction = library?.makeFunction(name: "released_vertex")
+            pipelineDescriptor.fragmentFunction = library?.makeFunction(name: "fragment_main")
+            releasedPipelineState = try device.makeRenderPipelineState(descriptor: pipelineDescriptor)
 
             func compute(_ name: String) throws -> MTLComputePipelineState? {
                 guard let function = library?.makeFunction(name: name) else { return nil }
@@ -303,6 +310,7 @@ final class SnowRenderer: NSObject {
            let window = WindowInfo.shared.getActiveWindow(), screenRect.intersects(window.frame) {
             cachedWindowRect = window.frame
             cachedWindowID = window.id
+            cachedWindowSampleTime = window.sampleTime
         } else {
             cachedWindowRect = CGRect(x: -1000, y: -1000, width: 0, height: 0)
             cachedWindowID = nil
@@ -318,8 +326,9 @@ final class SnowRenderer: NSObject {
         let bins = buffer.contents().bindMemory(to: UInt32.self, capacity: Self.landingBinCount)
         for bin in 0..<Self.landingBinCount where bins[bin] > 0 {
             let fraction = (Float(bin) + 0.5) / Float(Self.landingBinCount)
-            let amount = Float(bins[bin]) / 1000 * 0.005
-            snowdrifts.deposit(windowID: windowID, fraction: fraction, amount: amount)
+            // Bins hold the sum of size² of landed flakes, in 1/100 units.
+            let area = Float(bins[bin]) / 100 * Float.pi / 4
+            snowdrifts.deposit(windowID: windowID, fraction: fraction, area: area)
             bins[bin] = 0
         }
     }
@@ -378,18 +387,19 @@ extension SnowRenderer: MTKViewDelegate {
             driftWindow = SnowdriftWindow(
                 id: cachedWindowID,
                 frame: CGRect(x: CGFloat(uniforms.windowRect.x), y: CGFloat(uniforms.windowRect.y),
-                              width: CGFloat(uniforms.windowRect.z), height: CGFloat(uniforms.windowRect.w))
+                              width: CGFloat(uniforms.windowRect.z), height: CGFloat(uniforms.windowRect.w)),
+                sampleTime: cachedWindowSampleTime
             )
         } else {
             driftWindow = nil
         }
-        let burst = snowdrifts.update(activeWindow: driftWindow, deltaTime: deltaTime,
-                                      windStrength: Settings.shared.windStrength,
-                                      isEnabled: accumulationEnabled)
+        snowdrifts.update(activeWindow: driftWindow, isEnabled: accumulationEnabled, deltaTime: deltaTime,
+                          wind: Settings.shared.windStrength, cornerRadius: uniforms.windowCornerRadius,
+                          screenSize: screenSize)
         consumeLandings(in: slot)
-        releasedSnowflakes.append(contentsOf: burst)
-        SnowSimulation.updateReleased(&releasedSnowflakes, uniforms: uniforms)
-        let driftVertices = snowdrifts.makeVertices()
+        releasedSnowflakes.removeAll(keepingCapacity: true)
+        snowdrifts.appendParticles(to: &releasedSnowflakes)
+        let drifts = snowdrifts.renderables
 
         // MARK: Simulation (GPU)
         if slot.landingBuffer == nil {
@@ -432,13 +442,21 @@ extension SnowRenderer: MTKViewDelegate {
             }
         }
 
-        let driftBufferSize = driftVertices.count * MemoryLayout<SnowdriftVertex>.stride
+        // Height fields of all drifts, back to back; `driftOffsets` are byte offsets.
+        var driftOffsets: [Int] = []
+        let driftBufferSize = drifts.reduce(0) { $0 + $1.heights.count } * MemoryLayout<Float>.stride
         if driftBufferSize > 0, slot.driftBuffer?.length ?? 0 < driftBufferSize {
-            slot.driftBuffer = device.makeBuffer(length: max(4096, driftBufferSize), options: .storageModeShared)
+            slot.driftBuffer = device.makeBuffer(length: max(16_384, driftBufferSize), options: .storageModeShared)
         }
         if driftBufferSize > 0, let driftBuffer = slot.driftBuffer {
-            driftVertices.withUnsafeBytes { bytes in
-                driftBuffer.contents().copyMemory(from: bytes.baseAddress!, byteCount: driftBufferSize)
+            var offset = 0
+            for drift in drifts {
+                driftOffsets.append(offset)
+                drift.heights.withUnsafeBytes { bytes in
+                    driftBuffer.contents().advanced(by: offset).copyMemory(from: bytes.baseAddress!,
+                                                                           byteCount: bytes.count)
+                    offset += bytes.count
+                }
             }
         }
 
@@ -450,7 +468,7 @@ extension SnowRenderer: MTKViewDelegate {
            let renderEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) {
             renderEncoder.setVertexBytes(&uniforms, length: MemoryLayout<SnowUniforms>.stride, index: 1)
             renderEncoder.setFragmentBytes(&uniforms, length: MemoryLayout<SnowUniforms>.stride, index: 1)
-            // Back to front: far snow, veil, main snowfall, released snow, snowdrift.
+            // Back to front: far snow, veil, main snowfall, snowdrift, snow falling off it.
             let farCount = Int(uniforms.farFlakeCount)
             if farCount > 0, let farPipeline = farPipelineState {
                 renderEncoder.setRenderPipelineState(farPipeline)
@@ -465,14 +483,21 @@ extension SnowRenderer: MTKViewDelegate {
                 renderEncoder.setVertexBuffer(particleBuffer, offset: 0, index: 0)
                 renderEncoder.drawPrimitives(type: .point, vertexStart: 0, vertexCount: particleCount)
             }
-            if releasedCount > 0, let releasedBuffer = slot.releasedBuffer {
+            if !drifts.isEmpty, let driftPipeline = driftPipelineState, let driftBuffer = slot.driftBuffer {
+                renderEncoder.setRenderPipelineState(driftPipeline)
+                for (drift, offset) in zip(drifts, driftOffsets) {
+                    var params = drift.params
+                    renderEncoder.setVertexBytes(&params, length: MemoryLayout<SnowdriftParams>.stride, index: 2)
+                    renderEncoder.setFragmentBytes(&params, length: MemoryLayout<SnowdriftParams>.stride, index: 2)
+                    renderEncoder.setFragmentBuffer(driftBuffer, offset: offset, index: 0)
+                    renderEncoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                }
+            }
+            if releasedCount > 0, let releasedPipeline = releasedPipelineState,
+               let releasedBuffer = slot.releasedBuffer {
+                renderEncoder.setRenderPipelineState(releasedPipeline)
                 renderEncoder.setVertexBuffer(releasedBuffer, offset: 0, index: 0)
                 renderEncoder.drawPrimitives(type: .point, vertexStart: 0, vertexCount: releasedCount)
-            }
-            if !driftVertices.isEmpty, let driftPipeline = driftPipelineState, let driftBuffer = slot.driftBuffer {
-                renderEncoder.setRenderPipelineState(driftPipeline)
-                renderEncoder.setVertexBuffer(driftBuffer, offset: 0, index: 0)
-                renderEncoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: driftVertices.count)
             }
             renderEncoder.endEncoding()
             commandBuffer.present(drawable)
