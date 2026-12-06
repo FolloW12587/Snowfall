@@ -1,6 +1,9 @@
 #include <metal_stdlib>
 using namespace metal;
 
+// Units: positions, sizes and speeds are in backing pixels of the screen
+// (speeds per 1/60 s step); the drawable may be smaller, see `renderScale`.
+
 struct Snowflake {
     float2 position;
     float2 velocity;
@@ -13,9 +16,10 @@ struct VertexOut {
     float4 position [[position]];
     float pointSize [[point_size]];
     float4 color;
-    float haze;
+    float softness;
 };
 
+// Must match SnowUniforms in SnowRenderer.swift.
 struct Uniforms {
     float2 screenSize;
     float2 mousePosition;
@@ -31,7 +35,16 @@ struct Uniforms {
     float particleCount;
     float renderScale;
     float fogDensity;
+    /// Veil morphing clock: integral of the veil speed setting over time.
     float fogTime;
+    /// Seconds since the renderer started; drives sway and gusts.
+    float snowTime;
+    /// Integral of the gusting wind (per unit of flake size), for the stateless far layer.
+    float windDrift;
+    /// Integral of the veil's travel along the snowfall, in screen heights.
+    float veilTravel;
+    float farFlakeCount;
+    float windowCornerRadius;
 };
 
 float2 convert_to_metal_coordinates(float2 point, float2 viewSize) {
@@ -64,6 +77,11 @@ float random01(uint id, uint salt, float time) {
     return float(h >> 8) * (1.0 / 16777216.0);
 }
 
+/// Per-flake constant random value (does not change over time).
+float flake_constant(uint id, uint salt) {
+    return random01(id, salt, 0.0);
+}
+
 float spawn_x(uint id, uint salt, constant Uniforms &u) {
     return random01(id, salt, u.time) * (u.screenSize.x + 400.0) - 200.0;
 }
@@ -72,14 +90,44 @@ float random_size(uint id, uint salt, constant Uniforms &u) {
     return u.minSize + random01(id, salt, u.time) * (u.maxSize - u.minSize);
 }
 
+float size_fraction(float size, constant Uniforms &u) {
+    return saturate((size - u.minSize) / max(u.maxSize - u.minSize, 0.001));
+}
+
+/// Relative gust strength in [-0.75, 0.75]. Must match SnowRenderer.gust(at:).
+float gust(float t) {
+    return 0.35 * sin(t * 0.37) + 0.25 * sin(t * 0.91 + 1.3) + 0.15 * sin(t * 2.3 + 0.7);
+}
+
+/// Gusts travel across the screen in the wind direction instead of hitting everywhere at once.
+float local_gust(float x, constant Uniforms &u) {
+    float direction = u.windStrength >= 0.0 ? 1.0 : -1.0;
+    return gust(u.snowTime - x * direction / 900.0);
+}
+
+/// 0 inside the active window (with rounded corners), 1 outside, antialiased over one drawable pixel.
+float window_coverage(float2 point, constant Uniforms &u) {
+    if (!u.isWindowInteractionEnabled || u.windowRect.z <= 0.0) return 1.0;
+    float2 halfSize = u.windowRect.zw * 0.5;
+    float2 center = u.windowRect.xy + halfSize;
+    float radius = min(u.windowCornerRadius, min(halfSize.x, halfSize.y));
+    float2 q = abs(point - center) - halfSize + radius;
+    float distance = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;
+    return saturate(distance * u.renderScale + 0.5);
+}
+
+// MARK: - Simulation (main snowfall)
+
 kernel void init_snowflakes(device Snowflake *flakes [[buffer(0)]],
                             constant Uniforms &u [[buffer(1)]],
                             uint id [[thread_position_in_grid]]) {
     if (id >= uint(u.particleCount)) return;
     float size = random_size(id, 1, u);
+    // Bigger flakes read as nearer, so they also fall faster (parallax), with some spread.
+    float speedFraction = mix(random01(id, 3, u.time), size_fraction(size, u), 0.65);
     Snowflake flake;
     flake.position = float2(spawn_x(id, 0, u), random01(id, 2, u.time) * u.screenSize.y);
-    flake.velocity = float2(0.0, u.minSpeed + random01(id, 3, u.time) * (u.maxSpeed - u.minSpeed));
+    flake.velocity = float2(0.0, mix(u.minSpeed, u.maxSpeed, speedFraction));
     flake.color = float4(1.0, 1.0, 1.0, max(0.2, size / u.maxSize));
     flake.size = size;
     flake.hasLanded = false;
@@ -135,8 +183,17 @@ kernel void update_snowflakes(device Snowflake *flakes [[buffer(0)]],
             flake.hasLanded = false;
         }
     } else {
+        float wind = u.windStrength * (1.0 + local_gust(flake.position.x, u));
         flake.position += flake.velocity * step;
-        flake.position.x += u.windStrength * 0.05 * step * flake.size;
+        flake.position.x += wind * 0.05 * step * flake.size;
+
+        // Flutter: each flake sways with its own rhythm; bigger (nearer) flakes sway wider.
+        float sway = 0.25 + 0.6 * size_fraction(flake.size, u);
+        float frequency = 1.2 + flake_constant(id, 7) * 1.6;
+        float phase = flake_constant(id, 8) * 6.2831853;
+        flake.position.x += sin(u.snowTime * frequency + phase) * sway * step;
+        flake.position.y += cos(u.snowTime * frequency * 1.7 + phase) * 0.12 * sway * step;
+
         float2 direction = flake.position - u.mousePosition;
         float distanceSquared = dot(direction, direction);
         if (distanceSquared > 0.0 && distanceSquared < 2500.0) {
@@ -157,34 +214,18 @@ kernel void update_snowflakes(device Snowflake *flakes [[buffer(0)]],
     flakes[id] = flake;
 }
 
-float fog_window_visibility(float2 point, constant Uniforms &uniforms) {
-    if (!uniforms.isWindowInteractionEnabled || uniforms.windowRect.z <= 0.0) return 1.0;
-
-    float2 center = uniforms.windowRect.xy + uniforms.windowRect.zw * 0.5;
-    float2 halfSize = uniforms.windowRect.zw * 0.5;
-    float displayScale = uniforms.screenSize.y / 1080.0;
-    float radius = min(10.0 * displayScale, min(halfSize.x, halfSize.y));
-    float2 offset = abs(point - center) - halfSize + radius;
-    float distance = length(max(offset, 0.0)) + min(max(offset.x, offset.y), 0.0) - radius;
-    return smoothstep(0.0, 120.0 * displayScale, distance);
-}
+// MARK: - Main snowflakes
 
 vertex VertexOut vertex_main(const device Snowflake *snowflakes [[buffer(0)]],
                               constant Uniforms &uniforms [[buffer(1)]],
                               uint vertexID [[vertex_id]]) {
     VertexOut out;
     Snowflake flake = snowflakes[vertexID];
-    float2 pos = convert_to_metal_coordinates(flake.position, uniforms.screenSize);
-    float sizeRange = max(0.001, uniforms.maxSize - uniforms.minSize);
-    float depth = 1.0 - clamp((flake.size - uniforms.minSize) / sizeRange, 0.0, 1.0);
-    float haze = uniforms.fogDensity * (0.2 + depth * 0.8)
-        * fog_window_visibility(flake.position, uniforms);
-    out.position = float4(pos, 0, 1);
+    out.position = float4(convert_to_metal_coordinates(flake.position, uniforms.screenSize), 0, 1);
     out.pointSize = flake.size * uniforms.renderScale;
     out.color = flake.color;
-    out.color.rgb = mix(out.color.rgb, float3(0.82, 0.87, 0.93), haze * 0.3);
-    out.color.a *= 1.0 - haze * 0.75;
-    out.haze = haze;
+    // The nearest flakes are slightly out of focus.
+    out.softness = smoothstep(0.7, 1.0, size_fraction(flake.size, uniforms)) * 0.6;
     return out;
 }
 
@@ -192,7 +233,7 @@ fragment float4 fragment_main(VertexOut fragData [[stage_in]],
                                float2 pointCoord [[point_coord]]) {
     float dist = length(pointCoord - 0.5);
     float delta = fwidth(dist);
-    float innerEdge = mix(0.45 - delta, 0.16, fragData.haze);
+    float innerEdge = mix(0.45 - delta, 0.12, fragData.softness);
     float alpha = 1.0 - smoothstep(innerEdge, 0.48 + delta, dist);
     if (alpha < 0.01) discard_fragment();
 
@@ -200,58 +241,124 @@ fragment float4 fragment_main(VertexOut fragData [[stage_in]],
     return float4(fragData.color.rgb * finalAlpha, finalAlpha);
 }
 
-struct FogVertexOut {
+// MARK: - Far layer
+// Thousands of tiny, slow, faint flakes. They have no state: each position is a function
+// of the flake index and time, so the layer costs no simulation and no buffers.
+
+struct FarVertexOut {
+    float4 position [[position]];
+    float pointSize [[point_size]];
+    float alpha;
+};
+
+float wrap(float value, float period) {
+    return value - period * floor(value / period);
+}
+
+vertex FarVertexOut far_vertex(constant Uniforms &u [[buffer(1)]],
+                               uint id [[vertex_id]]) {
+    const float margin = 20.0;
+    float2 period = u.screenSize + 2.0 * margin;
+    float depth = flake_constant(id, 13);                 // 0 = farthest
+    float size = mix(1.2, 3.2, depth * depth);
+    float fall = mix(u.minSpeed, u.maxSpeed, 0.3 + 0.7 * flake_constant(id, 14))
+        * mix(0.22, 0.45, depth) * 60.0;                    // px per second
+    float frequency = 0.8 + flake_constant(id, 15) * 1.2;
+    float phase = flake_constant(id, 16) * 6.2831853;
+    float sway = sin(u.snowTime * frequency + phase) * mix(3.0, 10.0, depth);
+
+    float2 position;
+    position.y = wrap(flake_constant(id, 11) * period.y + u.snowTime * fall, period.y) - margin;
+    position.x = wrap(flake_constant(id, 12) * period.x + u.windDrift * size + sway, period.x) - margin;
+
+    FarVertexOut out;
+    out.position = float4(convert_to_metal_coordinates(position, u.screenSize), 0, 1);
+    float pointSize = size * u.renderScale;
+    out.alpha = mix(0.16, 0.45, depth) * (0.6 + 0.4 * u.fogDensity);
+    if (pointSize < 1.5) {
+        // Keep sub-pixel flakes as faint 1.5 px dots instead of aliased specks.
+        out.alpha *= pointSize / 1.5;
+        pointSize = 1.5;
+    }
+    out.pointSize = pointSize;
+    return out;
+}
+
+fragment float4 far_fragment(FarVertexOut in [[stage_in]],
+                             float2 pointCoord [[point_coord]],
+                             constant Uniforms &u [[buffer(1)]]) {
+    float shape = 1.0 - smoothstep(0.15, 0.5, length(pointCoord - 0.5));
+    float alpha = in.alpha * shape * window_coverage(in.position.xy / u.renderScale, u);
+    if (alpha < 0.004) discard_fragment();
+    return float4(1.0, 1.0, 1.0, alpha);
+}
+
+// MARK: - Veil
+// Snow haze drawn between the far layer and the main flakes. It is stretched into streaks
+// along the snowfall direction, travels with the far snow and brightens with passing gusts.
+
+struct VeilVertexOut {
     float4 position [[position]];
 };
 
-vertex FogVertexOut fog_vertex(uint vertexID [[vertex_id]]) {
+vertex VeilVertexOut veil_vertex(uint vertexID [[vertex_id]]) {
     const float2 positions[3] = { float2(-1, -1), float2(3, -1), float2(-1, 3) };
-    FogVertexOut out;
+    VeilVertexOut out;
     out.position = float4(positions[vertexID], 0, 1);
     return out;
 }
 
-float fog_hash(float2 point) {
+float veil_hash(float2 point) {
     float3 p3 = fract(float3(point.xyx) * 0.1031);
     p3 += dot(p3, p3.yzx + 33.33);
     return fract((p3.x + p3.y) * p3.z);
 }
 
-float fog_noise(float2 point) {
+float veil_noise(float2 point) {
     float2 cell = floor(point);
     float2 local = fract(point);
     local = local * local * (3.0 - 2.0 * local);
-    float a = fog_hash(cell);
-    float b = fog_hash(cell + float2(1, 0));
-    float c = fog_hash(cell + float2(0, 1));
-    float d = fog_hash(cell + float2(1, 1));
+    float a = veil_hash(cell);
+    float b = veil_hash(cell + float2(1, 0));
+    float c = veil_hash(cell + float2(0, 1));
+    float d = veil_hash(cell + float2(1, 1));
     return mix(mix(a, b, local.x), mix(c, d, local.x), local.y);
 }
 
-fragment float4 fog_fragment(FogVertexOut fragData [[stage_in]],
-                              constant Uniforms &uniforms [[buffer(1)]]) {
-    if (uniforms.fogDensity <= 0.0) discard_fragment();
-
-    float2 point = fragData.position.xy / uniforms.renderScale;
-    float2 uv = point / uniforms.screenSize;
-    float2 aspectUV = float2(uv.x * uniforms.screenSize.x / uniforms.screenSize.y, uv.y);
-    float wind = clamp(uniforms.windStrength, 0.0, 5.0);
-    float fogTime = uniforms.fogTime;
-    float2 largeFlow = float2(fogTime * (0.015 + wind * 0.004), fogTime * 0.005);
-    float largeNoise = fog_noise(aspectUV * 2.4 + largeFlow);
-    float2 detailFlow = float2(-fogTime * 0.012, fogTime * 0.018);
-    float detailNoise = fog_noise(aspectUV * 7.5 + detailFlow + (largeNoise - 0.5) * 0.35);
-    float banks = largeNoise * 0.75 + detailNoise * 0.25;
-    float densityVariation = (banks - 0.5) * 0.14;
-    float modulation = 1.0 + sin(fogTime * 0.27) * 0.035
-        + sin(fogTime * 0.11 + 1.7) * 0.015;
-    float verticalGradient = mix(0.94, 1.06, uv.y);
-    float alpha = uniforms.fogDensity * (0.38 + densityVariation) * modulation * verticalGradient;
-    alpha *= fog_window_visibility(point, uniforms);
-
-    if (alpha < 0.001) discard_fragment();
-    return float4(0.82, 0.87, 0.93, alpha);
+/// Direction the far snow travels on screen. Must match SnowRenderer.veilFlow.
+float2 veil_flow_direction(constant Uniforms &u) {
+    float fall = max(0.5 * (u.minSpeed + u.maxSpeed) * 0.35, 0.05);
+    float side = u.windStrength * 0.05 * 2.2;
+    return normalize(float2(side, fall));
 }
+
+fragment float4 veil_fragment(VeilVertexOut in [[stage_in]],
+                              constant Uniforms &u [[buffer(1)]]) {
+    float2 point = in.position.xy / u.renderScale;
+    float coverage = window_coverage(point, u);
+    if (coverage <= 0.0) discard_fragment();
+
+    float2 p = point / u.screenSize.y;
+    float2 along = veil_flow_direction(u);
+    float2 across = float2(along.y, -along.x);
+    // Coordinates in the snowfall frame: streaks are long along the fall and narrow across it.
+    // Streaks are small enough that the screen always holds a mix of thick and thin haze,
+    // so the overall density never drops out at once.
+    float2 c = float2(dot(p, across) * 7.0, (dot(p, along) - u.veilTravel) * 2.2);
+    float n = 0.55 * veil_noise(c)
+        + 0.30 * veil_noise(c * 2.03 + float2(u.fogTime * 0.11, 0.0))
+        + 0.15 * veil_noise(c * 4.10 - float2(0.0, u.fogTime * 0.07));
+    float banks = smoothstep(0.25, 0.8, n);
+
+    float gustiness = saturate(abs(u.windStrength) * 0.5);
+    float gustBoost = 1.0 + 0.35 * local_gust(point.x, u) * gustiness;
+    // Thin areas keep 65% of the average haze: it varies, but never clears completely.
+    float alpha = u.fogDensity * 0.32 * mix(0.65, 1.3, banks) * gustBoost * coverage;
+    if (alpha < 0.002) discard_fragment();
+    return float4(0.86, 0.90, 0.96, alpha);
+}
+
+// MARK: - Snowdrifts
 
 struct SnowdriftVertex {
     float2 position;

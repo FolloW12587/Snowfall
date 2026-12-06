@@ -134,7 +134,7 @@ struct MenuBarSettings: View {
                 }
 
                 Slider(value: $fogDensity, in: 0...100)
-                Text("Не затемняет активное окно")
+                Text("Дальний снег и дымка, над активным окном не видны")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

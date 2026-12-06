@@ -19,6 +19,11 @@ struct SnowUniforms {
     var renderScale: Float
     var fogDensity: Float
     var fogTime: Float
+    var snowTime: Float
+    var windDrift: Float
+    var veilTravel: Float
+    var farFlakeCount: Float
+    var windowCornerRadius: Float
 }
 
 /// Matches `RescaleParams` in SnowShader.metal.
@@ -37,7 +42,8 @@ final class SnowRenderer: NSObject {
     private var device: MTLDevice!
     private var commandQueue: MTLCommandQueue!
     private var renderPipelineState: MTLRenderPipelineState!
-    private var fogPipelineState: MTLRenderPipelineState!
+    private var farPipelineState: MTLRenderPipelineState!
+    private var veilPipelineState: MTLRenderPipelineState!
     private var driftPipelineState: MTLRenderPipelineState!
     private var initPipelineState: MTLComputePipelineState?
     private var updatePipelineState: MTLComputePipelineState?
@@ -77,6 +83,15 @@ final class SnowRenderer: NSObject {
     private var cachedWindowID: UInt32?
     private var lastDrawTime: CFTimeInterval = CACurrentMediaTime()
     private var fogAnimationTime: Float = 0
+    /// Clocks accumulated in Double so long sessions don't lose precision.
+    private var snowTime: Double = 0
+    private var windDrift: Double = 0
+    private var veilTravel: Double = 0
+    /// Corner radius used to mask the veil and far snow over the active window, in points.
+    /// Slightly smaller than typical macOS windows so the veil never covers window corners.
+    private let windowCornerRadiusPoints: CGFloat = 10
+    /// Far-layer flakes per screen at 100% veil, for a 1512x982 pt screen; scales with area.
+    private let farFlakesAtFullVeil = 12_000.0
 
     init(mtkView: MTKView, screenRect: CGRect, globalRect: CGRect, backingScaleFactor: CGFloat) {
         super.init()
@@ -118,7 +133,8 @@ final class SnowRenderer: NSObject {
             slot.landingWindowID = nil
         }
         renderPipelineState = nil
-        fogPipelineState = nil
+        farPipelineState = nil
+        veilPipelineState = nil
         driftPipelineState = nil
         initPipelineState = nil
         updatePipelineState = nil
@@ -177,9 +193,13 @@ final class SnowRenderer: NSObject {
             renderPipelineState = try device.makeRenderPipelineState(descriptor: pipelineDescriptor)
 
             pipelineDescriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
-            pipelineDescriptor.vertexFunction = library?.makeFunction(name: "fog_vertex")
-            pipelineDescriptor.fragmentFunction = library?.makeFunction(name: "fog_fragment")
-            fogPipelineState = try device.makeRenderPipelineState(descriptor: pipelineDescriptor)
+            pipelineDescriptor.vertexFunction = library?.makeFunction(name: "far_vertex")
+            pipelineDescriptor.fragmentFunction = library?.makeFunction(name: "far_fragment")
+            farPipelineState = try device.makeRenderPipelineState(descriptor: pipelineDescriptor)
+
+            pipelineDescriptor.vertexFunction = library?.makeFunction(name: "veil_vertex")
+            pipelineDescriptor.fragmentFunction = library?.makeFunction(name: "veil_fragment")
+            veilPipelineState = try device.makeRenderPipelineState(descriptor: pipelineDescriptor)
 
             pipelineDescriptor.vertexFunction = library?.makeFunction(name: "drift_vertex")
             pipelineDescriptor.fragmentFunction = library?.makeFunction(name: "drift_fragment")
@@ -242,8 +262,39 @@ final class SnowRenderer: NSObject {
             particleCount: Float(particleCount),
             renderScale: renderScale,
             fogDensity: Settings.shared.fogDensity,
-            fogTime: fogAnimationTime
+            fogTime: fogAnimationTime,
+            snowTime: Float(snowTime),
+            windDrift: Float(windDrift),
+            veilTravel: Float(veilTravel),
+            farFlakeCount: Float(farFlakeCount),
+            windowCornerRadius: Float(windowCornerRadiusPoints * backingScaleFactor)
         )
+    }
+
+    private var farFlakeCount: Int {
+        let area = Double(screenRect.width * screenRect.height) / (1512 * 982)
+        return Int(Double(Settings.shared.fogDensity) * farFlakesAtFullVeil * area)
+    }
+
+    /// Relative gust strength in [-0.75, 0.75]. Must match `gust` in SnowShader.metal.
+    private static func gust(at time: Double) -> Double {
+        0.35 * sin(time * 0.37) + 0.25 * sin(time * 0.91 + 1.3) + 0.15 * sin(time * 2.3 + 0.7)
+    }
+
+    /// Advances the clocks shared by the simulation, the far layer and the veil.
+    private func advanceClocks(by deltaTime: Float) {
+        let settings = Settings.shared
+        let dt = Double(deltaTime)
+        snowTime += dt
+        fogAnimationTime += deltaTime * settings.fogSpeed
+        // Same wind as the simulation applies per unit of flake size, integrated over time.
+        windDrift += Double(settings.windStrength) * (1 + Self.gust(at: snowTime)) * 0.05 * 60 * dt
+        // The veil travels with the far snow (see `veil_flow_direction` in the shader).
+        let fall = max(Double(settings.snowflakeSpeedRange.lowerBound + settings.snowflakeSpeedRange.upperBound)
+                       * 0.5 * 0.35, 0.05)
+        let side = Double(settings.windStrength) * 0.05 * 2.2
+        let pixelsPerSecond = (fall * fall + side * side).squareRoot() * 60
+        veilTravel += dt * Double(settings.fogSpeed) * pixelsPerSecond / Double(max(screenSize.y, 1))
     }
 
     /// Called every frame; `WindowInfo` keeps the per-frame cost to one single-window query.
@@ -316,7 +367,7 @@ extension SnowRenderer: MTKViewDelegate {
         let currentTime = CACurrentMediaTime()
         let deltaTime = Float(min(currentTime - lastDrawTime, 0.1))
         lastDrawTime = currentTime
-        fogAnimationTime += deltaTime * Settings.shared.fogSpeed
+        advanceClocks(by: deltaTime)
 
         var uniforms = makeCurrentUniforms()
         uniforms.deltaTime = deltaTime
@@ -397,13 +448,19 @@ extension SnowRenderer: MTKViewDelegate {
         if let renderPassDescriptor = view.currentRenderPassDescriptor,
            let drawable = view.currentDrawable,
            let renderEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) {
-            if uniforms.fogDensity > 0, let fogPipeline = fogPipelineState {
-                renderEncoder.setRenderPipelineState(fogPipeline)
-                renderEncoder.setFragmentBytes(&uniforms, length: MemoryLayout<SnowUniforms>.stride, index: 1)
+            renderEncoder.setVertexBytes(&uniforms, length: MemoryLayout<SnowUniforms>.stride, index: 1)
+            renderEncoder.setFragmentBytes(&uniforms, length: MemoryLayout<SnowUniforms>.stride, index: 1)
+            // Back to front: far snow, veil, main snowfall, released snow, snowdrift.
+            let farCount = Int(uniforms.farFlakeCount)
+            if farCount > 0, let farPipeline = farPipelineState {
+                renderEncoder.setRenderPipelineState(farPipeline)
+                renderEncoder.drawPrimitives(type: .point, vertexStart: 0, vertexCount: farCount)
+            }
+            if uniforms.fogDensity > 0, let veilPipeline = veilPipelineState {
+                renderEncoder.setRenderPipelineState(veilPipeline)
                 renderEncoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
             }
             renderEncoder.setRenderPipelineState(renderPipeline)
-            renderEncoder.setVertexBytes(&uniforms, length: MemoryLayout<SnowUniforms>.stride, index: 1)
             if particleCount > 0 {
                 renderEncoder.setVertexBuffer(particleBuffer, offset: 0, index: 0)
                 renderEncoder.drawPrimitives(type: .point, vertexStart: 0, vertexCount: particleCount)
