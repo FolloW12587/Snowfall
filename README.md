@@ -30,8 +30,8 @@ A lightweight menubar app that brings winter magic to your desktop with GPU-acce
 ### Customization
 - **3 Built-in Presets**: Light Snow, Comfortable Background, Blizzard
 - **Granular Controls**:
-  - Speed range (0.1–8.0)
-  - Size range (1–25)
+  - Speed range of the nearest flakes (0.1–8.0); smaller, more distant flakes fall slower in perspective
+  - Size range (1–25) and depth (0–100%): how strongly sizes lean towards small, distant flakes
   - Particle count (100–10,000)
   - Wind strength (0–500)
   - Haze and distant snow density (0–100%) and haze speed (0–300%)

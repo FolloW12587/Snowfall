@@ -24,6 +24,7 @@ struct SnowUniforms {
     var veilTravel: Float
     var farFlakeCount: Float
     var windowCornerRadius: Float
+    var sizeExponent: Float
 }
 
 /// Matches `RescaleParams` in SnowShader.metal.
@@ -32,6 +33,8 @@ private struct SnowRescaleParams {
     var toSpeed: simd_float2
     var fromSize: simd_float2
     var toSize: simd_float2
+    var fromExponent: Float
+    var toExponent: Float
 }
 
 final class SnowRenderer: NSObject {
@@ -76,6 +79,7 @@ final class SnowRenderer: NSObject {
     private var snowdrifts: SnowdriftController!
     private var appliedSpeedRange: ClosedRange<Float> = Settings.shared.snowflakeSpeedRange
     private var appliedSizeRange: ClosedRange<Float> = Settings.shared.snowflakeSizeRange
+    private var appliedSizeExponent: Float = Settings.shared.sizeExponent
 
     var mousePosition: simd_float2 = simd_float2(-1000, -1000)
     var screenSize: simd_float2 = .zero
@@ -227,7 +231,8 @@ final class SnowRenderer: NSObject {
     private func updateParticleRangesIfNeeded() {
         let settings = Settings.shared
         guard settings.snowflakeSpeedRange != appliedSpeedRange
-                || settings.snowflakeSizeRange != appliedSizeRange else { return }
+                || settings.snowflakeSizeRange != appliedSizeRange
+                || settings.sizeExponent != appliedSizeExponent else { return }
 
         if !needsParticleInitialization {
             // Rescale from the ranges the particles currently have (including a rescale
@@ -237,10 +242,13 @@ final class SnowRenderer: NSObject {
                 fromSpeed: from?.fromSpeed ?? Self.vector(appliedSpeedRange),
                 toSpeed: Self.vector(settings.snowflakeSpeedRange),
                 fromSize: from?.fromSize ?? Self.vector(appliedSizeRange),
-                toSize: Self.vector(settings.snowflakeSizeRange))
+                toSize: Self.vector(settings.snowflakeSizeRange),
+                fromExponent: from?.fromExponent ?? appliedSizeExponent,
+                toExponent: settings.sizeExponent)
         }
         appliedSpeedRange = settings.snowflakeSpeedRange
         appliedSizeRange = settings.snowflakeSizeRange
+        appliedSizeExponent = settings.sizeExponent
     }
 
     private static func vector(_ range: ClosedRange<Float>) -> simd_float2 {
@@ -274,13 +282,19 @@ final class SnowRenderer: NSObject {
             windDrift: Float(windDrift),
             veilTravel: Float(veilTravel),
             farFlakeCount: Float(farFlakeCount),
-            windowCornerRadius: Float(windowCornerRadiusPoints * backingScaleFactor)
+            windowCornerRadius: Float(windowCornerRadiusPoints * backingScaleFactor),
+            sizeExponent: Settings.shared.sizeExponent
         )
     }
 
     private var farFlakeCount: Int {
         let area = Double(screenRect.width * screenRect.height) / (1512 * 982)
         return Int(Double(Settings.shared.fogDensity) * farFlakesAtFullVeil * area)
+    }
+
+    /// Far-layer speed relative to the speed setting. Must match `far_speed_factor` in SnowShader.metal.
+    private static func farSpeedFactor(maxSize: Float) -> Double {
+        0.7 * pow(2.2 / Double(max(maxSize, 0.3)), 0.85)
     }
 
     /// Relative gust strength in [-0.75, 0.75]. Must match `gust` in SnowShader.metal.
@@ -298,7 +312,7 @@ final class SnowRenderer: NSObject {
         windDrift += Double(settings.windStrength) * (1 + Self.gust(at: snowTime)) * 0.05 * 60 * dt
         // The veil travels with the far snow (see `veil_flow_direction` in the shader).
         let fall = max(Double(settings.snowflakeSpeedRange.lowerBound + settings.snowflakeSpeedRange.upperBound)
-                       * 0.5 * 0.35, 0.05)
+                       * 0.5 * Self.farSpeedFactor(maxSize: settings.snowflakeSizeRange.upperBound), 0.05)
         let side = Double(settings.windStrength) * 0.05 * 2.2
         let pixelsPerSecond = (fall * fall + side * side).squareRoot() * 60
         veilTravel += dt * Double(settings.fogSpeed) * pixelsPerSecond / Double(max(screenSize.y, 1))

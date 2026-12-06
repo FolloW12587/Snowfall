@@ -9,6 +9,8 @@ struct Snowflake {
     float2 velocity;
     float4 color;
     float size;
+    /// The flake's own size; `size` shrinks below it while the flake melts on a window.
+    float baseSize;
     bool hasLanded;
 };
 
@@ -17,6 +19,8 @@ struct VertexOut {
     float pointSize [[point_size]];
     float4 color;
     float softness;
+    /// 1 for distant flakes, which pass behind the active window and are hidden by it.
+    float behindWindow;
 };
 
 // Must match SnowUniforms in SnowRenderer.swift.
@@ -45,6 +49,8 @@ struct Uniforms {
     float veilTravel;
     float farFlakeCount;
     float windowCornerRadius;
+    /// Size distribution exponent: 1 = uniform sizes, higher = more small, distant flakes.
+    float sizeExponent;
 };
 
 float2 convert_to_metal_coordinates(float2 point, float2 viewSize) {
@@ -58,6 +64,8 @@ struct RescaleParams {
     float2 toSpeed;
     float2 fromSize;
     float2 toSize;
+    float fromExponent;
+    float toExponent;
 };
 
 // Must match SnowRenderer.landingBinCount.
@@ -87,11 +95,29 @@ float spawn_x(uint id, uint salt, constant Uniforms &u) {
 }
 
 float random_size(uint id, uint salt, constant Uniforms &u) {
-    return u.minSize + random01(id, salt, u.time) * (u.maxSize - u.minSize);
+    return u.minSize + pow(random01(id, salt, u.time), u.sizeExponent) * (u.maxSize - u.minSize);
 }
 
 float size_fraction(float size, constant Uniforms &u) {
     return saturate((size - u.minSize) / max(u.maxSize - u.minSize, 0.001));
+}
+
+/// Perspective: a flake twice as far looks half as big and moves half as fast. The speed
+/// setting applies to the nearest (largest) flakes; smaller ones are scaled down by this.
+/// The exponent is a bit below 1 so the tiniest flakes don't come to a near standstill.
+float perspective(float size, float maxSize) {
+    return pow(max(size, 0.3) / max(maxSize, 0.3), 0.85);
+}
+
+/// Only flakes close enough to the viewer hit the active window; smaller (more distant)
+/// flakes pass behind it.
+bool is_near(float size, constant Uniforms &u) {
+    return size >= 0.4 * u.maxSize;
+}
+
+/// Far-layer speed relative to the speed setting. Must match SnowRenderer.farSpeedFactor.
+float far_speed_factor(constant Uniforms &u) {
+    return 0.7 * perspective(2.2, u.maxSize);
 }
 
 /// Relative gust strength in [-0.75, 0.75]. Must match SnowRenderer.gust(at:).
@@ -118,18 +144,36 @@ float window_coverage(float2 point, constant Uniforms &u) {
 
 // MARK: - Simulation (main snowfall)
 
+/// Gives a flake a random size and the speed and brightness that go with it. Each flake keeps
+/// these for good (only a settings change rescales them): if flakes were given new sizes when
+/// they melt on the window, near flakes (the only ones that hit it) would keep turning into
+/// small ones, which never turn back, and the snowfall would thin out.
+void assign_size(thread Snowflake &flake, uint id, uint salt, constant Uniforms &u) {
+    float size = random_size(id, salt, u);
+    flake.size = size;
+    flake.baseSize = size;
+    flake.velocity = float2(0.0, mix(u.minSpeed, u.maxSpeed, random01(id, salt + 100, u.time))
+        * perspective(size, u.maxSize));
+    flake.color = float4(1.0, 1.0, 1.0, max(0.2, size / u.maxSize));
+}
+
+/// Brings a flake that melted on the window back at the top, at full size. It re-enters only
+/// after the time it would still have needed to fall past the bottom: respawning right away
+/// would make flakes that hit the window cycle faster than the rest and crowd the screen.
+void respawn_after_window(thread Snowflake &flake, uint id, constant Uniforms &u) {
+    float remaining = max(u.screenSize.y - flake.position.y, 0.0);
+    flake.size = flake.baseSize;
+    flake.position = float2(spawn_x(id, 4, u), -flake.size - remaining);
+    flake.hasLanded = false;
+}
+
 kernel void init_snowflakes(device Snowflake *flakes [[buffer(0)]],
                             constant Uniforms &u [[buffer(1)]],
                             uint id [[thread_position_in_grid]]) {
     if (id >= uint(u.particleCount)) return;
-    float size = random_size(id, 1, u);
-    // Bigger flakes read as nearer, so they also fall faster (parallax), with some spread.
-    float speedFraction = mix(random01(id, 3, u.time), size_fraction(size, u), 0.65);
     Snowflake flake;
+    assign_size(flake, id, 1, u);
     flake.position = float2(spawn_x(id, 0, u), random01(id, 2, u.time) * u.screenSize.y);
-    flake.velocity = float2(0.0, mix(u.minSpeed, u.maxSpeed, speedFraction));
-    flake.color = float4(1.0, 1.0, 1.0, max(0.2, size / u.maxSize));
-    flake.size = size;
     flake.hasLanded = false;
     flakes[id] = flake;
 }
@@ -145,9 +189,15 @@ kernel void rescale_snowflakes(device Snowflake *flakes [[buffer(0)]],
                                uint id [[thread_position_in_grid]]) {
     if (id >= count) return;
     Snowflake flake = flakes[id];
-    float size = mix(p.toSize.x, p.toSize.y, range_fraction(flake.size, p.fromSize));
+    // Keep each flake's place in the distribution: undo the old exponent, apply the new one.
+    float seed = pow(range_fraction(flake.baseSize, p.fromSize), 1.0 / p.fromExponent);
+    float size = mix(p.toSize.x, p.toSize.y, pow(seed, p.toExponent));
+    flake.baseSize = size;
+    // Undo the old perspective scaling to find where the flake sits in the speed range.
+    float nearSpeed = flake.velocity.y / perspective(flake.baseSize, p.fromSize.y);
+    float speedFraction = range_fraction(nearSpeed, p.fromSpeed);
     flake.size = size;
-    flake.velocity.y = mix(p.toSpeed.x, p.toSpeed.y, range_fraction(flake.velocity.y, p.fromSpeed));
+    flake.velocity.y = mix(p.toSpeed.x, p.toSpeed.y, speedFraction) * perspective(size, p.toSize.y);
     flake.color.a = max(0.2, size / p.toSize.y);
     flakes[id] = flake;
 }
@@ -161,7 +211,9 @@ kernel void update_snowflakes(device Snowflake *flakes [[buffer(0)]],
     Snowflake flake = flakes[id];
     float step = u.deltaTime * 60.0;
 
+    // Flakes already melting on the window stay there even as they shrink.
     bool onWindow = u.isWindowInteractionEnabled
+        && (flake.hasLanded || is_near(flake.size, u))
         && flake.position.x >= u.windowRect.x
         && flake.position.x <= u.windowRect.x + u.windowRect.z
         && flake.position.y >= u.windowRect.y
@@ -186,17 +238,19 @@ kernel void update_snowflakes(device Snowflake *flakes [[buffer(0)]],
         flake.position += flake.velocity * (0.1 * step);
         flake.size -= 0.1 * step;
         if (flake.size <= 0.5) {
-            flake.position = float2(spawn_x(id, 4, u), -10.0);
-            flake.size = random_size(id, 5, u);
-            flake.hasLanded = false;
+            respawn_after_window(flake, id, u);
         }
+    } else if (flake.hasLanded) {
+        // The window it was melting on lost focus or moved away: finish it off the same way,
+        // otherwise it would keep falling shrunken for good.
+        respawn_after_window(flake, id, u);
     } else {
         float wind = u.windStrength * (1.0 + local_gust(flake.position.x, u));
         flake.position += flake.velocity * step;
         flake.position.x += wind * 0.05 * step * flake.size;
 
-        // Flutter: each flake sways with its own rhythm; bigger (nearer) flakes sway wider.
-        float sway = 0.25 + 0.6 * size_fraction(flake.size, u);
+        // Flutter: each flake sways with its own rhythm; distant flakes sway proportionally less.
+        float sway = 0.9 * perspective(flake.size, u.maxSize);
         float frequency = 1.2 + flake_constant(id, 7) * 1.6;
         float phase = flake_constant(id, 8) * 6.2831853;
         flake.position.x += sin(u.snowTime * frequency + phase) * sway * step;
@@ -234,15 +288,20 @@ vertex VertexOut vertex_main(const device Snowflake *snowflakes [[buffer(0)]],
     out.color = flake.color;
     // The nearest flakes are slightly out of focus.
     out.softness = smoothstep(0.7, 1.0, size_fraction(flake.size, uniforms)) * 0.6;
+    out.behindWindow = flake.hasLanded || is_near(flake.size, uniforms) ? 0.0 : 1.0;
     return out;
 }
 
 fragment float4 fragment_main(VertexOut fragData [[stage_in]],
-                               float2 pointCoord [[point_coord]]) {
+                               float2 pointCoord [[point_coord]],
+                               constant Uniforms &uniforms [[buffer(1)]]) {
     float dist = length(pointCoord - 0.5);
     float delta = fwidth(dist);
     float innerEdge = mix(0.45 - delta, 0.12, fragData.softness);
     float alpha = 1.0 - smoothstep(innerEdge, 0.48 + delta, dist);
+    if (fragData.behindWindow > 0.0) {
+        alpha *= window_coverage(fragData.position.xy / uniforms.renderScale, uniforms);
+    }
     if (alpha < 0.01) discard_fragment();
 
     float finalAlpha = fragData.color.a * alpha;
@@ -260,6 +319,7 @@ vertex VertexOut released_vertex(const device Snowflake *particles [[buffer(0)]]
     out.pointSize = max(particle.size * uniforms.renderScale, 1.0);
     out.color = particle.color;
     out.softness = particle.velocity.x;
+    out.behindWindow = 0.0;
     return out;
 }
 
@@ -283,11 +343,12 @@ vertex FarVertexOut far_vertex(constant Uniforms &u [[buffer(1)]],
     float2 period = u.screenSize + 2.0 * margin;
     float depth = flake_constant(id, 13);                 // 0 = farthest
     float size = mix(1.2, 3.2, depth * depth);
-    float fall = mix(u.minSpeed, u.maxSpeed, 0.3 + 0.7 * flake_constant(id, 14))
-        * mix(0.22, 0.45, depth) * 60.0;                    // px per second
+    // Beyond the smallest main flakes, so slower still than perspective alone suggests.
+    float fall = mix(u.minSpeed, u.maxSpeed, flake_constant(id, 14))
+        * 0.7 * perspective(size, u.maxSize) * 60.0;       // px per second
     float frequency = 0.8 + flake_constant(id, 15) * 1.2;
     float phase = flake_constant(id, 16) * 6.2831853;
-    float sway = sin(u.snowTime * frequency + phase) * mix(3.0, 10.0, depth);
+    float sway = sin(u.snowTime * frequency + phase) * mix(1.5, 5.0, depth);
 
     float2 position;
     position.y = wrap(flake_constant(id, 11) * period.y + u.snowTime * fall, period.y) - margin;
@@ -349,7 +410,7 @@ float veil_noise(float2 point) {
 
 /// Direction the far snow travels on screen. Must match SnowRenderer.veilFlow.
 float2 veil_flow_direction(constant Uniforms &u) {
-    float fall = max(0.5 * (u.minSpeed + u.maxSpeed) * 0.35, 0.05);
+    float fall = max(0.5 * (u.minSpeed + u.maxSpeed) * far_speed_factor(u), 0.05);
     float side = u.windStrength * 0.05 * 2.2;
     return normalize(float2(side, fall));
 }

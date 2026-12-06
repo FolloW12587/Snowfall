@@ -10,6 +10,7 @@ struct MenuBarSettings: View {
     @State private var windowInteraction: Bool = Settings.shared.windowInteraction
     @State private var snowAccumulationEnabled: Bool = Settings.shared.snowAccumulationEnabled
     @State private var windStrength: Float = Settings.shared.windStrength * 100
+    @State private var snowDepth: Float = Settings.shared.snowDepth * 100
     @State private var fogDensity: Float = Settings.shared.fogDensity * 100
     @State private var fogSpeed: Float = Settings.shared.fogSpeed * 100
     @State private var displayMode: DisplayMode = Settings.shared.displayMode
@@ -91,6 +92,22 @@ struct MenuBarSettings: View {
                         switchToCustom()
                     }
                 }
+            }
+
+            // --- DEPTH ---
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Глубина")
+                    Spacer()
+                    Text("\(Int(snowDepth))%")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+
+                Slider(value: $snowDepth, in: 0...100)
+                Text("Больше мелких далёких снежинок")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             // --- COUNT ---
@@ -203,6 +220,7 @@ struct MenuBarSettings: View {
         .onChange(of: maxSize) { _ in updateSettings() }
         .onChange(of: maxSnowflakes) { _ in updateSettings() }
         .onChange(of: windStrength) { _ in updateSettings() }
+        .onChange(of: snowDepth) { _ in updateSettings() }
         .onChange(of: fogDensity) { _ in updateSettings() }
         .onChange(of: fogSpeed) { _ in updateSettings() }
         .onChange(of: windowInteraction) { val in
@@ -248,6 +266,7 @@ struct MenuBarSettings: View {
         Settings.shared.snowflakeSizeRange = minSize...maxSize
         Settings.shared.maxSnowflakes = Int(maxSnowflakes)
         Settings.shared.windStrength = windStrength / 100
+        Settings.shared.snowDepth = snowDepth / 100
         Settings.shared.fogDensity = fogDensity / 100
         Settings.shared.fogSpeed = fogSpeed / 100
         Settings.shared.displayMode = displayMode
@@ -263,6 +282,7 @@ struct MenuBarSettings: View {
         minSize = s.snowflakeSizeRange.lowerBound
         maxSize = s.snowflakeSizeRange.upperBound
         maxSnowflakes = Float(s.maxSnowflakes)
+        snowDepth = s.snowDepth * 100
         windowInteraction = s.windowInteraction
         snowAccumulationEnabled = s.snowAccumulationEnabled
         windStrength = s.windStrength * 100

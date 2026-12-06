@@ -29,11 +29,16 @@ final class Settings: Codable {
     var fogDensity: Float = 0
     var fogSpeed: Float = 1.5
     var snowAccumulationEnabled: Bool = false
+    /// 0...1: how strongly flake sizes lean towards small, distant flakes.
+    var snowDepth: Float = 0.5
+
+    /// Exponent of the size distribution: 1 = uniform, 3 = mostly small flakes.
+    var sizeExponent: Float { 1 + 2 * snowDepth }
 
     private enum CodingKeys: String, CodingKey {
         case currentPreset, isPaused, displayMode, selectedMonitors, pauseInFullscreen
         case snowflakeSizeRange, maxSnowflakes, snowflakeSpeedRange, windStrength, meltingSpeed
-        case windowInteraction, fogDensity, fogSpeed, snowAccumulationEnabled
+        case windowInteraction, fogDensity, fogSpeed, snowAccumulationEnabled, snowDepth
     }
 
     private init() {
@@ -56,6 +61,7 @@ final class Settings: Codable {
         fogDensity = try values.decodeIfPresent(Float.self, forKey: .fogDensity) ?? 0
         fogSpeed = try values.decodeIfPresent(Float.self, forKey: .fogSpeed) ?? 1.5
         snowAccumulationEnabled = try values.decodeIfPresent(Bool.self, forKey: .snowAccumulationEnabled) ?? false
+        snowDepth = try values.decodeIfPresent(Float.self, forKey: .snowDepth) ?? 0.5
     }
 
     func applyPreset(_ preset: SnowPreset) {
@@ -97,6 +103,7 @@ final class Settings: Codable {
         fogDensity = settings.fogDensity
         fogSpeed = settings.fogSpeed
         snowAccumulationEnabled = settings.snowAccumulationEnabled
+        snowDepth = settings.snowDepth
     }
 }
 
