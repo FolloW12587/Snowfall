@@ -125,7 +125,7 @@ SnowfallApp/
 ### Performance Optimization
 - **GPU Simulation**: Snowfall lives in one GPU buffer updated by a compute kernel; landings on the active window are binned on the GPU and read back from completed frames only
 - **Height-Field Snowdrifts**: 64 columns per window instead of additional accumulated particles
-- **Adaptive Caching**: Window positions refreshed every 500ms and shared between displays
+- **Window Tracking**: The active window is resolved every 500ms or on app activation; its position is refreshed every frame while it may be moving (mouse held or recently moved) and 10 times a second otherwise, shared between displays
 - **Frame Budget**: 60 FPS, reduced to 30 FPS for low power or serious thermal states; frames are skipped rather than blocking the main thread
 - **Point Primitives**: Efficient anti-aliased circles via fragment shader
 

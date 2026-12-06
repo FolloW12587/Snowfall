@@ -75,8 +75,6 @@ final class SnowRenderer: NSObject {
 
     private var cachedWindowRect: CGRect = .zero
     private var cachedWindowID: UInt32?
-    private var lastWindowCheckTime: TimeInterval = 0
-    private let windowCheckInterval: TimeInterval = 0.5
     private var lastDrawTime: CFTimeInterval = CACurrentMediaTime()
     private var fogAnimationTime: Float = 0
 
@@ -248,18 +246,15 @@ final class SnowRenderer: NSObject {
         )
     }
 
+    /// Called every frame; `WindowInfo` keeps the per-frame cost to one single-window query.
     private func updateActiveWindowRect() {
-        let currentTime = CACurrentMediaTime()
-        if currentTime - lastWindowCheckTime > windowCheckInterval {
-            if Settings.shared.windowInteraction,
-               let window = WindowInfo.shared.getActiveWindow(), screenRect.intersects(window.frame) {
-                cachedWindowRect = window.frame
-                cachedWindowID = window.id
-            } else {
-                cachedWindowRect = CGRect(x: -1000, y: -1000, width: 0, height: 0)
-                cachedWindowID = nil
-            }
-            lastWindowCheckTime = currentTime
+        if Settings.shared.windowInteraction,
+           let window = WindowInfo.shared.getActiveWindow(), screenRect.intersects(window.frame) {
+            cachedWindowRect = window.frame
+            cachedWindowID = window.id
+        } else {
+            cachedWindowRect = CGRect(x: -1000, y: -1000, width: 0, height: 0)
+            cachedWindowID = nil
         }
     }
 

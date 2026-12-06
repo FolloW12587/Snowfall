@@ -7,22 +7,75 @@ struct ActiveWindowInfo: Equatable {
     var frame: CGRect
 }
 
-class WindowInfo {
+/// Tracks the focused window. Which window is active is resolved with a full window-list
+/// scan every 0.5 s or right after another app activates. The position of that window comes
+/// from a single-window query (~0.5 ms of WindowServer IPC): every frame while it may be
+/// moving (mouse button held, or it moved within the last 0.5 s), 10 times a second otherwise.
+/// Results are shared by the renderers of all displays. Main thread only.
+final class WindowInfo {
     static let shared = WindowInfo()
     private let launchpadLayer = 27
-    private var lastCheckTime: CFTimeInterval = -.infinity
+    private let scanInterval: CFTimeInterval = 0.5
+    /// Displays render in the same run-loop pass; one query per pass is enough.
+    private let movingRefreshInterval: CFTimeInterval = 1.0 / 240
+    private let idleRefreshInterval: CFTimeInterval = 0.1
+    private let movingHoldTime: CFTimeInterval = 0.5
+    private var lastScanTime: CFTimeInterval = -.infinity
+    private var lastFrameRefreshTime: CFTimeInterval = -.infinity
+    private var lastMoveTime: CFTimeInterval = -.infinity
     private var cachedWindow: ActiveWindowInfo?
+    private var activationObserver: NSObjectProtocol?
+
+    private init() {
+        activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.lastScanTime = -.infinity
+        }
+    }
 
     func getActiveWindow() -> ActiveWindowInfo? {
         let now = CACurrentMediaTime()
-        if now - lastCheckTime < 0.5 { return cachedWindow }
-        lastCheckTime = now
-        cachedWindow = queryActiveWindow()
+        let previous = cachedWindow
+        if now - lastScanTime >= scanInterval {
+            scan(at: now)
+        } else if let window = cachedWindow, now - lastFrameRefreshTime >= refreshInterval(at: now) {
+            lastFrameRefreshTime = now
+            if let frame = queryFrame(of: window.id) {
+                cachedWindow?.frame = frame
+            } else {
+                // Closed, minimized or moved off-screen: find the new active window right away.
+                scan(at: now)
+            }
+        }
+        if let previous, let current = cachedWindow, previous.id == current.id, previous.frame != current.frame {
+            lastMoveTime = now
+        }
         return cachedWindow
     }
 
-    func getActiveWindowRect() -> CGRect? {
-        getActiveWindow()?.frame
+    private func refreshInterval(at time: CFTimeInterval) -> CFTimeInterval {
+        let mayBeMoving = NSEvent.pressedMouseButtons & 1 != 0 || time - lastMoveTime < movingHoldTime
+        return mayBeMoving ? movingRefreshInterval : idleRefreshInterval
+    }
+
+    private func scan(at time: CFTimeInterval) {
+        lastScanTime = time
+        lastFrameRefreshTime = time
+        cachedWindow = queryActiveWindow()
+    }
+
+    private func queryFrame(of windowID: UInt32) -> CGRect? {
+        // The API expects raw CGWindowID values in the array, not CFNumbers:
+        // an array of NSNumber silently returns no windows.
+        var value = UnsafeRawPointer(bitPattern: UInt(windowID))
+        guard let ids = CFArrayCreate(nil, &value, 1, nil),
+              let info = (CGWindowListCreateDescriptionFromArray(ids) as? [[String: Any]])?.first,
+              info[kCGWindowIsOnscreen as String] as? Bool == true,
+              let bounds = info[kCGWindowBounds as String] as? NSDictionary,
+              let frame = CGRect(dictionaryRepresentation: bounds)
+        else { return nil }
+        return frame
     }
 
     private func queryActiveWindow() -> ActiveWindowInfo? {
