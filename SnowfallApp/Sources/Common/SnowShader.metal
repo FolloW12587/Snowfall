@@ -40,6 +40,123 @@ float2 convert_to_metal_coordinates(float2 point, float2 viewSize) {
                   (2.0f * -point.y * inverseViewSize.y) + 1.0f);
 }
 
+struct RescaleParams {
+    float2 fromSpeed;
+    float2 toSpeed;
+    float2 fromSize;
+    float2 toSize;
+};
+
+// Must match SnowRenderer.landingBinCount.
+constant uint kLandingBinCount = 256;
+
+uint hash_uint(uint x) {
+    x ^= x >> 16;
+    x *= 0x7feb352dU;
+    x ^= x >> 15;
+    x *= 0x846ca68bU;
+    x ^= x >> 16;
+    return x;
+}
+
+float random01(uint id, uint salt, float time) {
+    uint h = hash_uint(id * 0x9E3779B9U ^ hash_uint(salt * 0x85EBCA6BU + as_type<uint>(time)));
+    return float(h >> 8) * (1.0 / 16777216.0);
+}
+
+float spawn_x(uint id, uint salt, constant Uniforms &u) {
+    return random01(id, salt, u.time) * (u.screenSize.x + 400.0) - 200.0;
+}
+
+float random_size(uint id, uint salt, constant Uniforms &u) {
+    return u.minSize + random01(id, salt, u.time) * (u.maxSize - u.minSize);
+}
+
+kernel void init_snowflakes(device Snowflake *flakes [[buffer(0)]],
+                            constant Uniforms &u [[buffer(1)]],
+                            uint id [[thread_position_in_grid]]) {
+    if (id >= uint(u.particleCount)) return;
+    float size = random_size(id, 1, u);
+    Snowflake flake;
+    flake.position = float2(spawn_x(id, 0, u), random01(id, 2, u.time) * u.screenSize.y);
+    flake.velocity = float2(0.0, u.minSpeed + random01(id, 3, u.time) * (u.maxSpeed - u.minSpeed));
+    flake.color = float4(1.0, 1.0, 1.0, max(0.2, size / u.maxSize));
+    flake.size = size;
+    flake.hasLanded = false;
+    flakes[id] = flake;
+}
+
+float range_fraction(float value, float2 range) {
+    if (range.y <= range.x) return 0.0;
+    return clamp((value - range.x) / (range.y - range.x), 0.0, 1.0);
+}
+
+kernel void rescale_snowflakes(device Snowflake *flakes [[buffer(0)]],
+                               constant RescaleParams &p [[buffer(1)]],
+                               constant uint &count [[buffer(2)]],
+                               uint id [[thread_position_in_grid]]) {
+    if (id >= count) return;
+    Snowflake flake = flakes[id];
+    float size = mix(p.toSize.x, p.toSize.y, range_fraction(flake.size, p.fromSize));
+    flake.size = size;
+    flake.velocity.y = mix(p.toSpeed.x, p.toSpeed.y, range_fraction(flake.velocity.y, p.fromSpeed));
+    flake.color.a = max(0.2, size / p.toSize.y);
+    flakes[id] = flake;
+}
+
+kernel void update_snowflakes(device Snowflake *flakes [[buffer(0)]],
+                              constant Uniforms &u [[buffer(1)]],
+                              device atomic_uint *landings [[buffer(2)]],
+                              constant uint &accumulate [[buffer(3)]],
+                              uint id [[thread_position_in_grid]]) {
+    if (id >= uint(u.particleCount)) return;
+    Snowflake flake = flakes[id];
+    float step = u.deltaTime * 60.0;
+
+    bool onWindow = u.isWindowInteractionEnabled
+        && flake.position.x >= u.windowRect.x
+        && flake.position.x <= u.windowRect.x + u.windowRect.z
+        && flake.position.y >= u.windowRect.y
+        && flake.position.y <= u.windowRect.y + u.windowRect.w;
+
+    if (onWindow) {
+        if (accumulate != 0 && !flake.hasLanded) {
+            float fraction = (flake.position.x - u.windowRect.x) / max(u.windowRect.z, 1.0);
+            uint bin = min(kLandingBinCount - 1, uint(max(fraction, 0.0) * float(kLandingBinCount)));
+            // Fixed point: 1/1000 of a size unit.
+            atomic_fetch_add_explicit(&landings[bin], uint(flake.size * 1000.0), memory_order_relaxed);
+            flake.hasLanded = true;
+        }
+        flake.position += flake.velocity * (0.1 * step);
+        flake.size -= 0.1 * step;
+        if (flake.size <= 0.5) {
+            flake.position = float2(spawn_x(id, 4, u), -10.0);
+            flake.size = random_size(id, 5, u);
+            flake.hasLanded = false;
+        }
+    } else {
+        flake.position += flake.velocity * step;
+        flake.position.x += u.windStrength * 0.05 * step * flake.size;
+        float2 direction = flake.position - u.mousePosition;
+        float distanceSquared = dot(direction, direction);
+        if (distanceSquared > 0.0 && distanceSquared < 2500.0) {
+            float distance = sqrt(distanceSquared);
+            float force = (50.0 - distance) / 50.0;
+            flake.position += direction / distance * (force * 20.0 * step);
+        }
+        if (flake.position.y > u.screenSize.y + flake.size) {
+            flake.position = float2(spawn_x(id, 6, u), -flake.size);
+            flake.hasLanded = false;
+        }
+        if (flake.position.x > u.screenSize.x + 200.0) {
+            flake.position.x = -100.0;
+        } else if (flake.position.x < -200.0) {
+            flake.position.x = u.screenSize.x + 100.0;
+        }
+    }
+    flakes[id] = flake;
+}
+
 float fog_window_visibility(float2 point, constant Uniforms &uniforms) {
     if (!uniforms.isWindowInteractionEnabled || uniforms.windowRect.z <= 0.0) return 1.0;
 

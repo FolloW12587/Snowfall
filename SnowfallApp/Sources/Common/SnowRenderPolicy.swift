@@ -10,6 +10,6 @@ enum SnowRenderPolicy {
     }
 
     static func framesPerSecond(lowPower: Bool, thermalState: ProcessInfo.ThermalState) -> Int {
-        lowPower || thermalState == .serious || thermalState == .critical ? 20 : 30
+        lowPower || thermalState == .serious || thermalState == .critical ? 30 : 60
     }
 }

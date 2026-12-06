@@ -62,16 +62,16 @@ final class SnowdriftController {
         attached = drift
     }
 
-    func deposit(at x: Float, amount: Float) {
-        guard var drift = attached, drift.frame.width > 0 else { return }
-        let position = (x - Float(drift.frame.minX)) / Float(drift.frame.width)
-        let column = min(columnCount - 1, max(0, Int(position * Float(columnCount))))
-        add(amount * 0.1, to: column - 2, heights: &drift.heights)
-        add(amount * 0.35, to: column - 1, heights: &drift.heights)
-        add(amount, to: column, heights: &drift.heights)
-        add(amount * 0.35, to: column + 1, heights: &drift.heights)
-        add(amount * 0.1, to: column + 2, heights: &drift.heights)
-        attached = drift
+    /// `fraction` is the landing position across the window width (0...1).
+    func deposit(windowID: UInt32, fraction: Float, amount: Float) {
+        guard attached?.id == windowID else { return }
+        let column = min(columnCount - 1, max(0, Int(fraction * Float(columnCount))))
+        // Mutate in place: copying `attached` first would duplicate the heights array on every call.
+        add(amount * 0.1, to: column - 2, heights: &attached!.heights)
+        add(amount * 0.35, to: column - 1, heights: &attached!.heights)
+        add(amount, to: column, heights: &attached!.heights)
+        add(amount * 0.35, to: column + 1, heights: &attached!.heights)
+        add(amount * 0.1, to: column + 2, heights: &attached!.heights)
     }
 
     func makeVertices() -> [SnowdriftVertex] {

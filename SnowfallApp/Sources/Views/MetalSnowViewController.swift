@@ -29,7 +29,7 @@ class MetalSnowViewController: NSViewController {
         mtkView.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
         mtkView.layer?.isOpaque = false
         let metalLayer = mtkView.layer as! CAMetalLayer
-        metalLayer.maximumDrawableCount = 2
+        metalLayer.maximumDrawableCount = 3
         metalLayer.contentsScale = mtkView.drawableSize.width / screenRect.width
         metalLayer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
 

@@ -21,20 +21,45 @@ struct SnowUniforms {
     var fogTime: Float
 }
 
+/// Matches `RescaleParams` in SnowShader.metal.
+private struct SnowRescaleParams {
+    var fromSpeed: simd_float2
+    var toSpeed: simd_float2
+    var fromSize: simd_float2
+    var toSize: simd_float2
+}
+
 final class SnowRenderer: NSObject {
+    /// Must match `kLandingBinCount` in SnowShader.metal.
+    static let landingBinCount = 256
+    static let maxFramesInFlight = 3
+
     private var device: MTLDevice!
     private var commandQueue: MTLCommandQueue!
     private var renderPipelineState: MTLRenderPipelineState!
     private var fogPipelineState: MTLRenderPipelineState!
     private var driftPipelineState: MTLRenderPipelineState!
-    private var snowflakes: [Snowflake] = []
+    private var initPipelineState: MTLComputePipelineState?
+    private var updatePipelineState: MTLComputePipelineState?
+    private var rescalePipelineState: MTLComputePipelineState?
+
+    /// The main snowfall lives only on the GPU; it is copied to `savedParticles`
+    /// while GPU resources are released, so pausing doesn't reset the snowfall.
+    private var particleBuffer: MTLBuffer?
+    private var savedParticles: [Snowflake] = []
+    private var needsParticleInitialization = true
+    private var pendingRescale: SnowRescaleParams?
     private var releasedSnowflakes: [Snowflake] = []
+
     private final class FrameSlot {
-        var buffer: MTLBuffer?
+        var releasedBuffer: MTLBuffer?
         var driftBuffer: MTLBuffer?
+        var landingBuffer: MTLBuffer?
+        /// Window the landing bins were recorded against; nil when nothing was recorded.
+        var landingWindowID: UInt32?
         let available = DispatchSemaphore(value: 1)
     }
-    private let frameSlots = [FrameSlot(), FrameSlot()]
+    private let frameSlots = (0..<SnowRenderer.maxFramesInFlight).map { _ in FrameSlot() }
     private var nextFrameSlot = 0
     private var particleCount: Int = 0
     private var globalRect: CGRect!
@@ -68,7 +93,7 @@ final class SnowRenderer: NSObject {
                                 Float(screenRect.height * backingScaleFactor))
         self.renderScale = Float(mtkView.drawableSize.width) / screenSize.x
         self.snowdrifts = SnowdriftController(scale: Float(backingScaleFactor))
-        generateSnowflakes()
+        self.particleCount = Settings.shared.maxSnowflakes
     }
 
     func resetFrameTime() {
@@ -77,22 +102,63 @@ final class SnowRenderer: NSObject {
 
     func restoreGPUResources(in view: MTKView) {
         device = view.device
-        commandQueue = device.makeCommandQueue(maxCommandBufferCount: 2)
+        commandQueue = device.makeCommandQueue(maxCommandBufferCount: Self.maxFramesInFlight)
         renderScale = Float(view.drawableSize.width) / screenSize.x
         autoreleasepool { createPipelineStates() }
+        restoreParticleBuffer()
         resetFrameTime()
     }
 
     func releaseGPUResources() {
+        waitForFramesInFlight()
+        saveParticles()
+        particleBuffer = nil
         for slot in frameSlots {
-            slot.buffer = nil
+            slot.releasedBuffer = nil
             slot.driftBuffer = nil
+            slot.landingBuffer = nil
+            slot.landingWindowID = nil
         }
         renderPipelineState = nil
         fogPipelineState = nil
         driftPipelineState = nil
+        initPipelineState = nil
+        updatePipelineState = nil
+        rescalePipelineState = nil
         commandQueue = nil
         device = nil
+    }
+
+    private func waitForFramesInFlight() {
+        for slot in frameSlots where slot.available.wait(timeout: .now() + 0.25) == .success {
+            slot.available.signal()
+        }
+    }
+
+    private func saveParticles() {
+        guard let particleBuffer, !needsParticleInitialization, particleCount > 0,
+              particleBuffer.length >= particleCount * MemoryLayout<Snowflake>.stride else { return }
+        let pointer = particleBuffer.contents().bindMemory(to: Snowflake.self, capacity: particleCount)
+        savedParticles = Array(UnsafeBufferPointer(start: pointer, count: particleCount))
+    }
+
+    private func restoreParticleBuffer() {
+        if savedParticles.count == particleCount, particleCount > 0 {
+            particleBuffer = savedParticles.withUnsafeBytes {
+                device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared)
+            }
+            needsParticleInitialization = false
+        } else {
+            allocateParticleBuffer()
+        }
+        savedParticles = []
+    }
+
+    private func allocateParticleBuffer() {
+        particleBuffer = device.makeBuffer(length: max(1, particleCount) * MemoryLayout<Snowflake>.stride,
+                                           options: .storageModeShared)
+        needsParticleInitialization = true
+        pendingRescale = nil
     }
 
     private func createPipelineStates() {
@@ -120,33 +186,40 @@ final class SnowRenderer: NSObject {
             pipelineDescriptor.vertexFunction = library?.makeFunction(name: "drift_vertex")
             pipelineDescriptor.fragmentFunction = library?.makeFunction(name: "drift_fragment")
             driftPipelineState = try device.makeRenderPipelineState(descriptor: pipelineDescriptor)
+
+            func compute(_ name: String) throws -> MTLComputePipelineState? {
+                guard let function = library?.makeFunction(name: name) else { return nil }
+                return try device.makeComputePipelineState(function: function)
+            }
+            initPipelineState = try compute("init_snowflakes")
+            updatePipelineState = try compute("update_snowflakes")
+            rescalePipelineState = try compute("rescale_snowflakes")
         } catch {
-            print("Render Pipeline Error: \(error)")
+            print("Pipeline Error: \(error)")
         }
-    }
-
-    private func generateSnowflakes() {
-        particleCount = Settings.shared.maxSnowflakes
-        initializeParticles()
-    }
-
-    private func initializeParticles() {
-        appliedSpeedRange = Settings.shared.snowflakeSpeedRange
-        appliedSizeRange = Settings.shared.snowflakeSizeRange
-        snowflakes = SnowSimulation.initialize(count: particleCount, uniforms: makeCurrentUniforms())
     }
 
     private func updateParticleRangesIfNeeded() {
         let settings = Settings.shared
-        let speedChanged = settings.snowflakeSpeedRange != appliedSpeedRange
-        let sizeChanged = settings.snowflakeSizeRange != appliedSizeRange
-        guard speedChanged || sizeChanged else { return }
+        guard settings.snowflakeSpeedRange != appliedSpeedRange
+                || settings.snowflakeSizeRange != appliedSizeRange else { return }
 
-        SnowSimulation.rescale(&snowflakes,
-                               fromSpeed: appliedSpeedRange, toSpeed: settings.snowflakeSpeedRange,
-                               fromSize: appliedSizeRange, toSize: settings.snowflakeSizeRange)
+        if !needsParticleInitialization {
+            // Rescale from the ranges the particles currently have (including a rescale
+            // that is queued but not yet encoded).
+            let from = pendingRescale
+            pendingRescale = SnowRescaleParams(
+                fromSpeed: from?.fromSpeed ?? Self.vector(appliedSpeedRange),
+                toSpeed: Self.vector(settings.snowflakeSpeedRange),
+                fromSize: from?.fromSize ?? Self.vector(appliedSizeRange),
+                toSize: Self.vector(settings.snowflakeSizeRange))
+        }
         appliedSpeedRange = settings.snowflakeSpeedRange
         appliedSizeRange = settings.snowflakeSizeRange
+    }
+
+    private static func vector(_ range: ClosedRange<Float>) -> simd_float2 {
+        simd_float2(range.lowerBound, range.upperBound)
     }
 
     private func makeCurrentUniforms() -> SnowUniforms {
@@ -189,6 +262,28 @@ final class SnowRenderer: NSObject {
             lastWindowCheckTime = currentTime
         }
     }
+
+    /// Feeds landings recorded by the GPU into the snowdrift. Only called once the slot's
+    /// previous command buffer has completed, so the bins are final.
+    private func consumeLandings(in slot: FrameSlot) {
+        guard let buffer = slot.landingBuffer else { return }
+        defer { slot.landingWindowID = nil }
+        guard let windowID = slot.landingWindowID else { return }
+        let bins = buffer.contents().bindMemory(to: UInt32.self, capacity: Self.landingBinCount)
+        for bin in 0..<Self.landingBinCount where bins[bin] > 0 {
+            let fraction = (Float(bin) + 0.5) / Float(Self.landingBinCount)
+            let amount = Float(bins[bin]) / 1000 * 0.005
+            snowdrifts.deposit(windowID: windowID, fraction: fraction, amount: amount)
+            bins[bin] = 0
+        }
+    }
+
+    private func dispatch(_ encoder: MTLComputeCommandEncoder, _ pipeline: MTLComputePipelineState, count: Int) {
+        encoder.setComputePipelineState(pipeline)
+        let width = min(pipeline.threadExecutionWidth, pipeline.maxTotalThreadsPerThreadgroup)
+        encoder.dispatchThreads(MTLSize(width: count, height: 1, depth: 1),
+                                threadsPerThreadgroup: MTLSize(width: width, height: 1, depth: 1))
+    }
 }
 
 extension SnowRenderer: MTKViewDelegate {
@@ -204,20 +299,22 @@ extension SnowRenderer: MTKViewDelegate {
 
     private func drawFrame(in view: MTKView) {
         let slot = frameSlots[nextFrameSlot]
+        // Never block the main thread: skip the frame if the GPU is still busy with this slot.
         guard slot.available.wait(timeout: .now()) == .success else { return }
         var submitted = false
         defer { if !submitted { slot.available.signal() } }
         guard let commandQueue, let device,
               let renderPipeline = renderPipelineState,
-              let commandBuffer = commandQueue.makeCommandBuffer(),
-              let drawable = view.currentDrawable,
-              let renderPassDescriptor = view.currentRenderPassDescriptor else { return }
+              let initPipeline = initPipelineState,
+              let updatePipeline = updatePipelineState,
+              let rescalePipeline = rescalePipelineState else { return }
 
         if particleCount != Settings.shared.maxSnowflakes {
-            generateSnowflakes()
-        } else {
-            updateParticleRangesIfNeeded()
+            particleCount = Settings.shared.maxSnowflakes
+            allocateParticleBuffer()
         }
+        updateParticleRangesIfNeeded()
+        guard let particleBuffer, let commandBuffer = commandQueue.makeCommandBuffer() else { return }
 
         updateActiveWindowRect()
 
@@ -243,27 +340,49 @@ extension SnowRenderer: MTKViewDelegate {
         let burst = snowdrifts.update(activeWindow: driftWindow, deltaTime: deltaTime,
                                       windStrength: Settings.shared.windStrength,
                                       isEnabled: accumulationEnabled)
+        consumeLandings(in: slot)
         releasedSnowflakes.append(contentsOf: burst)
         SnowSimulation.updateReleased(&releasedSnowflakes, uniforms: uniforms)
-        let landingHandler: ((Float, Float) -> Void)? = accumulationEnabled ? { x, amount in
-            self.snowdrifts.deposit(at: x, amount: amount)
-        } : nil
-        SnowSimulation.update(&snowflakes, uniforms: uniforms, onLanding: landingHandler)
         let driftVertices = snowdrifts.makeVertices()
 
-        let totalParticleCount = particleCount + releasedSnowflakes.count
-        let bufferSize = totalParticleCount * MemoryLayout<Snowflake>.stride
-        if slot.buffer?.length ?? 0 < bufferSize {
-            slot.buffer = device.makeBuffer(length: bufferSize, options: .storageModeShared)
+        // MARK: Simulation (GPU)
+        if slot.landingBuffer == nil {
+            slot.landingBuffer = device.makeBuffer(length: Self.landingBinCount * MemoryLayout<UInt32>.stride,
+                                                   options: .storageModeShared)
         }
-        guard let particleBuffer = slot.buffer else { return }
-        snowflakes.withUnsafeBytes { bytes in
-            particleBuffer.contents().copyMemory(from: bytes.baseAddress!, byteCount: particleCount * MemoryLayout<Snowflake>.stride)
+        guard let landingBuffer = slot.landingBuffer,
+              let compute = commandBuffer.makeComputeCommandEncoder() else { return }
+        compute.setBuffer(particleBuffer, offset: 0, index: 0)
+        if particleCount > 0 {
+            if needsParticleInitialization {
+                compute.setBytes(&uniforms, length: MemoryLayout<SnowUniforms>.stride, index: 1)
+                dispatch(compute, initPipeline, count: particleCount)
+            } else if var rescale = pendingRescale {
+                var count = UInt32(particleCount)
+                compute.setBytes(&rescale, length: MemoryLayout<SnowRescaleParams>.stride, index: 1)
+                compute.setBytes(&count, length: MemoryLayout<UInt32>.stride, index: 2)
+                dispatch(compute, rescalePipeline, count: particleCount)
+            }
+            var accumulate: UInt32 = accumulationEnabled && cachedWindowID != nil ? 1 : 0
+            compute.setBytes(&uniforms, length: MemoryLayout<SnowUniforms>.stride, index: 1)
+            compute.setBuffer(landingBuffer, offset: 0, index: 2)
+            compute.setBytes(&accumulate, length: MemoryLayout<UInt32>.stride, index: 3)
+            dispatch(compute, updatePipeline, count: particleCount)
+            slot.landingWindowID = accumulate != 0 ? cachedWindowID : nil
         }
-        if !releasedSnowflakes.isEmpty {
+        compute.endEncoding()
+        needsParticleInitialization = false
+        pendingRescale = nil
+
+        // MARK: Per-frame CPU data
+        let releasedCount = releasedSnowflakes.count
+        let releasedSize = releasedCount * MemoryLayout<Snowflake>.stride
+        if releasedSize > 0, slot.releasedBuffer?.length ?? 0 < releasedSize {
+            slot.releasedBuffer = device.makeBuffer(length: max(4096, releasedSize), options: .storageModeShared)
+        }
+        if releasedSize > 0, let releasedBuffer = slot.releasedBuffer {
             releasedSnowflakes.withUnsafeBytes { bytes in
-                particleBuffer.contents().advanced(by: particleCount * MemoryLayout<Snowflake>.stride)
-                    .copyMemory(from: bytes.baseAddress!, byteCount: releasedSnowflakes.count * MemoryLayout<Snowflake>.stride)
+                releasedBuffer.contents().copyMemory(from: bytes.baseAddress!, byteCount: releasedSize)
             }
         }
 
@@ -277,25 +396,36 @@ extension SnowRenderer: MTKViewDelegate {
             }
         }
 
-        let renderEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor)!
-        if uniforms.fogDensity > 0, let fogPipeline = fogPipelineState {
-            renderEncoder.setRenderPipelineState(fogPipeline)
-            renderEncoder.setFragmentBytes(&uniforms, length: MemoryLayout<SnowUniforms>.stride, index: 1)
-            renderEncoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-        }
-        renderEncoder.setRenderPipelineState(renderPipeline)
-        renderEncoder.setVertexBuffer(particleBuffer, offset: 0, index: 0)
-        renderEncoder.setVertexBytes(&uniforms, length: MemoryLayout<SnowUniforms>.stride, index: 1)
-        renderEncoder.drawPrimitives(type: .point, vertexStart: 0, vertexCount: totalParticleCount)
-        if !driftVertices.isEmpty, let driftPipeline = driftPipelineState, let driftBuffer = slot.driftBuffer {
-            renderEncoder.setRenderPipelineState(driftPipeline)
-            renderEncoder.setVertexBuffer(driftBuffer, offset: 0, index: 0)
+        // MARK: Rendering
+        // Acquire the drawable as late as possible; if none is available, still commit the
+        // simulation so the snowfall keeps moving.
+        if let renderPassDescriptor = view.currentRenderPassDescriptor,
+           let drawable = view.currentDrawable,
+           let renderEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) {
+            if uniforms.fogDensity > 0, let fogPipeline = fogPipelineState {
+                renderEncoder.setRenderPipelineState(fogPipeline)
+                renderEncoder.setFragmentBytes(&uniforms, length: MemoryLayout<SnowUniforms>.stride, index: 1)
+                renderEncoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            }
+            renderEncoder.setRenderPipelineState(renderPipeline)
             renderEncoder.setVertexBytes(&uniforms, length: MemoryLayout<SnowUniforms>.stride, index: 1)
-            renderEncoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: driftVertices.count)
+            if particleCount > 0 {
+                renderEncoder.setVertexBuffer(particleBuffer, offset: 0, index: 0)
+                renderEncoder.drawPrimitives(type: .point, vertexStart: 0, vertexCount: particleCount)
+            }
+            if releasedCount > 0, let releasedBuffer = slot.releasedBuffer {
+                renderEncoder.setVertexBuffer(releasedBuffer, offset: 0, index: 0)
+                renderEncoder.drawPrimitives(type: .point, vertexStart: 0, vertexCount: releasedCount)
+            }
+            if !driftVertices.isEmpty, let driftPipeline = driftPipelineState, let driftBuffer = slot.driftBuffer {
+                renderEncoder.setRenderPipelineState(driftPipeline)
+                renderEncoder.setVertexBuffer(driftBuffer, offset: 0, index: 0)
+                renderEncoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: driftVertices.count)
+            }
+            renderEncoder.endEncoding()
+            commandBuffer.present(drawable)
         }
-        renderEncoder.endEncoding()
 
-        commandBuffer.present(drawable)
         commandBuffer.addCompletedHandler { _ in slot.available.signal() }
         nextFrameSlot = (nextFrameSlot + 1) % frameSlots.count
         submitted = true
